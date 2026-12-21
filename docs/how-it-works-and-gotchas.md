@@ -44,7 +44,9 @@ The packaged safeguards, layered on top of that datapath (all live-verified on a
   controller is reachable on the current uplink. If not, it falls open (never installs the `/1` routes) so a dead
   controller or captive portal cannot black-hole the wifi.
 - Continuous resilience watchdog (`ziti-guard`): probes egress THROUGH the tunnel every ~10s whenever the wildcard
-  intercept is live, and falls open to direct internet if the tunnel stops carrying data mid-session.
+  intercept is live, and falls open to direct internet if the tunnel stops carrying data mid-session. It is also what
+  closes `lan->wan` in full mode, and only after the tunnel has proved it carries data; the LuCI toggle leaves
+  `lan->wan` alone.
 - DNS integration: adds per-domain forwarding of chosen (overlay + home) domains to ZET's resolver while leaving
   dnsmasq's own default resolver untouched, so private Ziti names and home names resolve as-at-home without ever
   risking general DNS.
@@ -118,10 +120,12 @@ of CIDR/hostname services, and for the exit side in `host` mode.
 - Cause: the C tunneler's embedded resolver lives at the `.2` of the `--dns-ip-range` (`100.64.0.2` for the default
   `100.64.0.0/10`), NOT `.1`. `.1` is the tun's own local interface IP, so a packet to `100.64.0.1` is delivered
   locally to whatever binds it (nothing, once dnsmasq is excluded), never routed into the tun. ZET proves this itself:
-  on start it adds `nameserver 100.64.0.2` to `/etc/resolv.conf`, and there is a `100.64.0.0/10 dev ziti0` route so
-  `.2` routes INTO ziti0 where lwIP answers it.
+  on start it writes `nameserver 100.64.0.2` as its resolver line, and there is a `100.64.0.0/10 dev ziti0` route so
+  `.2` routes INTO ziti0 where lwIP answers it. Our build sends that line to `/var/run/ziti-edge-tunnel/resolv.conf`
+  rather than `/etc/resolv.conf`, so a stopped tunnel cannot leave the router itself pointed at a dead resolver.
 - Fix: forward to `100.64.0.2` (the `dns_resolver_ip` default). Confirm with
-  `logread -e ziti-edge-tunnel | grep -i dns` (look for the `--dns-upstream is set` line) and `cat /etc/resolv.conf`.
+  `logread -e ziti-edge-tunnel | grep -i dns` (look for the `--dns-upstream is set` line) and
+  `cat /var/run/ziti-edge-tunnel/resolv.conf`.
 
 ### dnsmasq binds ziti0's IP and squats the resolver address
 - Symptom: nothing can serve on the ziti resolver address because dnsmasq already holds `100.64.0.1:53` /
@@ -140,9 +144,16 @@ of CIDR/hostname services, and for the exit side in `host` mode.
 - Fix: the `ziti-guard` continuous watchdog. Its trigger is ROUTE-BASED -- it guards whenever `0.0.0.0/1` is actually
   routed via `ziti0` (full-tunnel live), independent of any `tunnel_mode` UCI flag, because the device's full-tunnel
   comes from an enrolled wildcard identity rather than the LuCI toggle. It probes egress THROUGH the tunnel every
-  ~10s; after 3 straight failures it falls open (stop ZET, flush the `/1` routes, restore `lan->wan`) and STAYS open.
-  It runs as its OWN procd service so that its fall-open -- which stops ZET -- cannot kill the process doing the
-  recovery.
+  ~10s; after 3 straight failures it falls open: restore `lan->wan`, then activate a bypass routing table (a copy of
+  `main` without the `ziti0` routes) with one `ip rule`. ZET keeps running, so overlay SSH stays reachable, and the
+  watchdog lifts the bypass once the tunnel carries data again. If the bypass table cannot be built, or if ZET is
+  not running in the first place, it stops ZET and flushes the `/1` routes instead, then retries on a
+  5/10/20/30-minute backoff. It runs as its OWN procd service so that the fallback, which stops ZET, cannot kill
+  the process doing the recovery.
+- The bypass is not lifted by ZET disappearing. A restart, a reload or a crash respawn all leave it up, following
+  the uplink, until a probe proves the tunnel healthy -- otherwise a restart would hand clients back to a tunnel
+  nobody has shown works. Without that, it needs a lasting reason held for 180s (procd holds no instance, a LuCI
+  Stop, or split mode with ZET running and no intercept).
 
 ### Captive portals
 - Hotel/airport portals intercept HTTP to a local or public address. Directly-connected uplink traffic stays direct
@@ -206,6 +217,22 @@ of CIDR/hostname services, and for the exit side in `host` mode.
   CLI-enrolled identities were invisible. Fixed to enumerate `/etc/ziti/identities/*.json` (ZET's source of truth),
   filtering out ZET's runtime `config.json` status file, and deriving controller (from the identity's `ztAPI`) +
   status (active/disabled/stopped).
+
+### The feed URL must name openziti.io, never the github.io path
+- `opkg update` against `https://openziti.github.io/ziti-openwrt/<arch>` fails on **every** OpenWRT device, not
+  just GL firmware. The openziti org has a Pages custom domain, so GitHub answers that path with a 301 to
+  `openziti.io` **over plain http**. OpenWRT's `wget` is `uclient-fetch`, and it segfaults on an https -> http
+  downgrade instead of following it: `xsystem: wget: Child killed by signal 11`, then
+  `opkg_download: ... wget returned -1`. Reproduced 5/5 by hand and 3/3 through opkg on a GL-BE3600 on
+  2026-12-21. An https -> https redirect is fine, and so is an http -> https upgrade, so the downgrade is the
+  trigger.
+- Nothing about signing is involved. The key and the index are correct; the fetch dies before any signature is
+  read. The failure is also quiet -- `opkg update` continues and succeeds for the other feeds, so the symptom
+  the user actually meets is `opkg install ziti-edge-tunnel` reporting an unknown package.
+- Consequence worth knowing: because of this, no device has ever installed these packages from the public feed.
+  Every install to date was a hand-copied ipk. Use `https://openziti.io/ziti-openwrt/<arch>` everywhere, and
+  keep `BASE_URL` in `.github/workflows/publish-feed.yml` pinned to it -- that value is what the generated
+  landing page tells users to paste.
 
 ## 4. Tried and abandoned
 

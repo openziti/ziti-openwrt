@@ -52,20 +52,22 @@ return view.extend({
 		o.placeholder = '1.1.1.1';
 
 		o = ws.option(form.Value, 'watchdog_interval', _('Check interval (s)'),
-			_('Seconds between probes while full-tunnel is up.'));
-		o.datatype = 'uinteger'; o.placeholder = '10';
+			_('Seconds between probes while full-tunnel is up. Minimum 1: zero would spin the watchdog ' +
+			  'with no pause between probe rounds.'));
+		o.datatype = 'range(1,3600)'; o.placeholder = '10';
 
 		o = ws.option(form.Value, 'watchdog_fails', _('Failures before fallback'),
 			_('Consecutive failed probes before falling back to direct internet.'));
-		o.datatype = 'uinteger'; o.placeholder = '3';
+		o.datatype = 'range(1,1000)'; o.placeholder = '3';
 
 		o = ws.option(form.Value, 'watchdog_timeout', _('Probe timeout (s)'),
-			_('Per-probe HTTPS timeout.'));
-		o.datatype = 'uinteger'; o.placeholder = '5';
+			_('Per-probe HTTPS timeout. Minimum 1: curl reads a timeout of zero as no timeout at all, ' +
+			  'so a stalled probe would hang the watchdog.'));
+		o.datatype = 'range(1,120)'; o.placeholder = '5';
 
 		o = ws.option(form.Value, 'watchdog_grace', _('Startup grace (s)'),
 			_('Delay after a (re)start before the first probe, so ziti-edge-tunnel has time to connect.'));
-		o.datatype = 'uinteger'; o.placeholder = '20';
+		o.datatype = 'range(0,3600)'; o.placeholder = '20';
 
 		o = ws.option(form.Value, 'verify_expect_ip', _('Expected egress IP (optional)'),
 			_('If set, a probe only counts as healthy when traffic egresses from this IP -- proving it tunneled ' +

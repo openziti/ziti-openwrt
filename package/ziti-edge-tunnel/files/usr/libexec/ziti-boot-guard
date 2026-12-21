@@ -4,29 +4,71 @@
 # ziti-boot-guard -- make unattended full-tunnel boot safe on a travel router.
 #
 # The overriding rule: the last thing we can have is "the wifi doesn't work".
-# Every failure path here falls OPEN (restore direct LAN->WAN, tear down the
-# tunnel), never closed. Fail-closed is only ever the deliberate result of a
-# SUCCESSFUL verification, applied by the LuCI tunnel-mode toggle -- never a
-# side effect of a boot that could not prove the tunnel carries data.
+# Every failure path here falls OPEN (restore direct LAN->WAN, divert around or
+# tear down the tunnel), never closed. Fail-closed is only ever the deliberate
+# result of a SUCCESSFUL health check: the watchdog removes lan->wan on a tick
+# that has just proved the tunnel carries data, and on no other path. It is
+# never a side effect of a boot that could not prove the tunnel carries data:
+# every start of the tunnel and of the watchdog puts lan->wan back first, so a
+# boot after a power cut does not inherit the previous session's fail-closed.
 #
 # Subcommands:
-#   refresh-hosts   Re-resolve EVERY controller in EVERY enabled identity via
-#                   direct DNS (ignoring /etc/hosts) and rewrite the managed
+#   refresh-hosts   Re-resolve EVERY controller in EVERY enabled identity by
+#                   asking dnsmasq's upstream servers directly (never dnsmasq,
+#                   which answers from /etc/hosts) and rewrite the managed
 #                   /etc/hosts block. Cleans stale pins (a changed controller IP
 #                   otherwise blocks ZET from ever connecting).
-#   preflight       FULL mode only. Refresh pins, then prove at least one
-#                   controller is reachable RIGHT NOW over the direct uplink.
+#   open-direct     Put lan->wan forwarding back, disable the DNS-leak REJECT
+#                   rule and, when no /1 route points at ziti0 any more, lift
+#                   the bypass. Run by the watchdog's own exit trap, after
+#                   `ziti-guard stop` and by the package prerm, so neither the
+#                   direct path nor a frozen bypass table can outlive the thing
+#                   that maintained it.
+#   preflight       Restores lan->wan unconditionally, then, FULL mode only:
+#                   refresh pins and prove at least one controller is reachable
+#                   RIGHT NOW over the direct uplink.
 #                   Reachable -> exit 0 (init proceeds to start ZET).
 #                   Unreachable -> fall open and exit 1 (init must NOT start ZET).
-#   verify          FULL mode only. Runs detached, AFTER ZET is supposed to be
-#                   online. Require, within a bounded window: ZET running, a
-#                   controller reachable, the /1 intercept routes actually point
-#                   at ziti0, AND egress returns data THROUGH the tunnel.
-#                   PASS -> clear the failure counter, leave fail-closed intact.
-#                   FAIL -> fall open, bump the failure counter, and after
-#                   max_boot_failures disable boot-autostart.
+#   watchdog        The ziti-guard service. Every watchdog_interval seconds,
+#                   while a /1 intercept points at ziti0, require HTTPS through
+#                   the tunnel, DNS through the tunnel and the local resolver.
+#                   Healthy -> close lan->wan (full mode), lift any bypass.
+#                   watchdog_fails failures in a row -> fall open.
+#                   It also does the boot accounting: a boot whose tunnel is not
+#                   proved healthy within watchdog_grace + verify_tries x
+#                   verify_interval seconds, or that falls open before it is, is
+#                   a failed boot. After max_boot_failures failed boots in a row
+#                   boot-autostart is disabled and no retry runs.
+#   bypass-active   Exit 0 when the fall-open bypass is live (for LuCI).
 #
-# preflight/verify are no-ops (exit 0) in split mode or when boot_verify=0.
+# The gates are no-ops in split mode or when boot_verify=0, apart from
+# preflight's restore of lan->wan, which always runs.
+#
+# A fall-open does NOT stop the tunnel. It installs a bypass routing table --
+# a copy of main with every ziti0 route removed, terminated by an unreachable
+# default -- and activates it with a single ip rule. The tunnel keeps running,
+# so the overlay SSH service that is the only remote way into this box survives
+# the failure that made us fall open. Recovery deletes that one rule.
+#
+# Stopping the tunnel remains the fallback, used only when the bypass table
+# cannot be built or carries no real default. That way the new path can never
+# leave the router worse off than the old one. With no tunnel process running
+# there is nothing to divert around, so a fall-open then installs no bypass at
+# all: a bypass nobody refreshes is a frozen copy of main that strands every
+# client the moment the uplink moves.
+#
+# Once installed, the bypass stays while the tunnel process is merely absent (a
+# crash and respawn, a restart, a reload): a restart proves nothing about the
+# exit. It is lifted when a health check passes, or when the reason to guard has
+# gone: boot_verify off, the tunnel stopped for good, or split mode with no
+# intercept. Until then the watchdog keeps it following the uplink.
+#
+# When a fall-open leaves the tunnel stopped -- mid-session, or at boot when
+# preflight refused to start it -- the watchdog retries on a backoff
+# (watchdog_retry_delays, default 5/10/20/30 minutes, the last repeating, each
+# at least 60 s). It never restarts a tunnel whose autostart is disabled or that
+# the operator stopped from LuCI. Set watchdog_retry=0 to stay fallen open until
+# a reboot.
 
 set -u
 
@@ -34,25 +76,183 @@ IDENT_DIR="/etc/ziti/identities"
 HOSTS_FILE="/etc/hosts"
 HOSTS_BEGIN="# BEGIN ziti-managed (ziti-boot-guard)"
 HOSTS_END="# END ziti-managed (ziti-boot-guard)"
+# The firewall zone the LuCI toggle puts ziti0 in. Named here as well because
+# the fail-closed step has to prove clients can reach it.
+FW_ZONE_NAME="ziti"
 FAIL_FILE="/etc/ziti/autostart-failures"
 STATE_FILE="/etc/ziti/boot-guard.state"
+# Present while a fall-open the watchdog should retry out of is outstanding.
+# A file, because the boot-time fall-open happens in preflight, run from the
+# tunnel's init script, a different process from the watchdog that retries.
+FELL_OPEN_FILE="/etc/ziti/boot-guard.fell-open"
 INIT="/etc/init.d/ziti-edge-tunnel"
+# Written by LuCI's Stop button (rpcd service_action stop), removed by its Start
+# and Restart and by the watchdog once it sees the tunnel running again. While it
+# exists the watchdog never restarts the tunnel. /var/run, so a reboot forgets it.
+USER_STOP_FILE="/var/run/ziti-edge-tunnel.user-stopped"
 
 log() { logger -t ziti-guard "$*"; }
 
+# A sleep that a signal can cut short. ash runs a trap only once the foreground
+# command returns, and procd follows SIGTERM with SIGKILL after 5 s, so a plain
+# `sleep 20` meant the exit trap almost never ran. `wait` returns at once on a
+# trapped signal.
+nap() { sleep "$1" & wait $!; }
+
+# The tunnel daemon itself is running. `pidof` alone also matches the
+# `ziti-edge-tunnel enroll` that rpcd runs, so only a process whose arguments
+# include `run` counts.
+zet_running() {
+	local p a
+	for p in $(pidof ziti-edge-tunnel 2>/dev/null); do
+		a=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
+		case " $a " in *" run "*) return 0 ;; esac
+	done
+	return 1
+}
+
+# procd still holds a ziti-edge-tunnel instance, running or waiting to respawn.
+# False only once the service was stopped (or never started). Falls back to the
+# process check when ubus cannot answer.
+zet_registered() {
+	local out
+	out=$(ubus call service list '{"name":"ziti-edge-tunnel"}' 2>/dev/null) || { zet_running; return; }
+	echo "$out" | grep -q '"instances"'
+}
+
+# ---- firewall lock ----
+# rpcd's tunnel-mode switch and this guard both edit the firewall through the
+# uci CLI, which stages every change in the one shared /tmp/.uci. Without a lock
+# either side's `uci commit firewall` can publish the other's half-built edit,
+# or delete a section the other just staged. A mkdir lock, because it needs no
+# helper process: OpenWrt's `lock` applet leaves a holder process behind, and a
+# lock that outlives a killed watchdog would stall every later fall-open. The
+# wait is bounded and a stale or overdue lock is taken over: a fall-open must
+# never wait on a lock for long. The same lock, with the same rules, is in rpcd.
+FW_LOCK_DIR="/var/lock/ziti-fw.lock"
+FW_LOCKED=0
+fw_lock() {
+	local i=0 max="${FW_LOCK_WAIT:-15}" holder
+	mkdir -p /var/lock 2>/dev/null
+	while ! mkdir "$FW_LOCK_DIR" 2>/dev/null; do
+		holder=$(cat "$FW_LOCK_DIR/pid" 2>/dev/null)
+		# Our own: a trap running inside a locked section.
+		[ "$holder" = "$$" ] && return 0
+		if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+			rm -rf "$FW_LOCK_DIR"
+			continue
+		fi
+		i=$((i+1))
+		if [ "$i" -gt "$max" ]; then
+			log "firewall lock held by '${holder:-?}' for ${max}s; taking it over"
+			rm -rf "$FW_LOCK_DIR"
+			mkdir "$FW_LOCK_DIR" 2>/dev/null || return 0
+			break
+		fi
+		sleep 1
+	done
+	echo "$$" > "$FW_LOCK_DIR/pid" 2>/dev/null
+	FW_LOCKED=1
+}
+fw_unlock() {
+	[ "$FW_LOCKED" = 1 ] || return 0
+	[ "$(cat "$FW_LOCK_DIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$FW_LOCK_DIR"
+	FW_LOCKED=0
+}
+
+is_ipv4() { echo "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
+
 # ---- UCI-backed knobs (with defaults). Trimmed of whitespace so a stray space
 # in a hand-edited value cannot silently disable a safeguard. ----
-uci_get() { uci -q get "ziti.main.$1" 2>/dev/null | tr -d '[:space:]'; }
+# NOTE: the whitespace set is spelled out. BusyBox tr does not implement
+# character classes, so `tr -d '[:space:]'` reads as the literal set
+# [ : s p a c e ] and silently deletes those letters from every value --
+# verified on OpenWrt 23.05.5, where `split` comes back as `lit`.
+uci_get() { uci -q get "ziti.main.$1" 2>/dev/null | tr -d ' \t\n\r'; }
+
+# Every numeric knob below reaches something that can take the router off the
+# air: `ip route flush`, `ip rule del`, `curl -m`, `sleep`. None of them may be
+# passed through unchecked. A non-numeric value is worse than useless -- under
+# `set -u` an ash-family shell treats `$((p-1))` on one as a fatal arithmetic
+# error and EXITS, which procd respawns straight back into the same death --
+# and an out-of-range one is how `curl -m 0` ends up meaning "wait forever".
+# Out of range or not a number: use the default and say so.
+cfg_num() {
+	local v="$1" def="$2" lo="$3" hi="$4" name="$5"
+	case "$v" in
+		"") echo "$def"; return 0 ;;
+		*[!0-9]*) log "config: ziti.main.$name='$v' is not a number; using $def"; echo "$def"; return 0 ;;
+	esac
+	# Canonical decimal. BusyBox `test` reads 0376 as 376 but ash arithmetic reads
+	# it as octal 254 -- the main table -- so every later $((t+1)) and `flush table`
+	# has to see the same number the range check saw. Over nine digits is out of
+	# range by any knob here, and keeps the arithmetic far from overflow.
+	v=$(echo "$v" | sed 's/^0*//'); [ -n "$v" ] || v=0
+	case "$v" in
+		?????????*) log "config: ziti.main.$name is too long; using $def"; echo "$def"; return 0 ;;
+	esac
+	if [ "$v" -lt "$lo" ] || [ "$v" -gt "$hi" ]; then
+		log "config: ziti.main.$name=$v outside $lo-$hi; using $def"
+		echo "$def"; return 0
+	fi
+	echo "$v"
+}
+
+# UCI booleans are 1/0, true/false, on/off, yes/no, enabled/disabled. Comparing
+# against the literal 1 made every other spelling read as "off", which silently
+# turned off the safeguards rather than the feature the user meant.
+is_true() {
+	case "$1" in
+		1|true|TRUE|True|on|ON|On|yes|YES|Yes|enabled|ENABLED) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
 cfg_mode()      { local m; m=$(uci_get tunnel_mode); [ -n "$m" ] || m="split"; echo "$m"; }
-cfg_verify()    { local v; v=$(uci_get boot_verify); [ -n "$v" ] || v=1; echo "$v"; }
-cfg_expect_ip() { uci_get verify_expect_ip; }
-cfg_maxfail()   { local n; n=$(uci_get max_boot_failures); [ -n "$n" ] || n=3; echo "$n"; }
-cfg_tries()     { local n; n=$(uci_get verify_tries); [ -n "$n" ] || n=12; echo "$n"; }
-cfg_interval()  { local n; n=$(uci_get verify_interval); [ -n "$n" ] || n=5; echo "$n"; }
-cfg_wd_interval() { local n; n=$(uci_get watchdog_interval); [ -n "$n" ] || n=10; echo "$n"; }
-cfg_wd_fails()    { local n; n=$(uci_get watchdog_fails);    [ -n "$n" ] || n=3;  echo "$n"; }
-cfg_wd_grace()    { local n; n=$(uci_get watchdog_grace);    [ -n "$n" ] || n=20; echo "$n"; }
-cfg_wd_timeout()  { local n; n=$(uci_get watchdog_timeout);  [ -n "$n" ] || n=5;  echo "$n"; }
+cfg_verify()    { local v; v=$(uci_get boot_verify); [ -n "$v" ] || v=1; is_true "$v" && echo 1 || echo 0; }
+cfg_expect_ip() { local v; v=$(uci_get verify_expect_ip); is_ipv4 "$v" && echo "$v"; }
+# Routing table and ip-rule priority used for the fall-open bypass. Deliberately
+# NOT 9910: that is GL firmware's own VPN direct table (rtp2.sh), which their
+# clean_local_direct_route() flushes wholesale whenever their VPN framework
+# runs. Ours has to survive that.
+# The bypass uses two tables, this one and the next (t and t+1). 253, 254 and
+# 255 are the kernel's own default, main and local tables: aiming `ip route
+# flush` at one of those wipes the routing the recovery depends on, so neither
+# t nor t+1 may land on them.
+cfg_bypass_table() {
+	local n
+	n=$(cfg_num "$(uci_get bypass_table)" 9920 1 65533 bypass_table)
+	if [ "$n" -ge 252 ] && [ "$n" -le 255 ]; then
+		log "config: bypass_table=$n or $((n+1)) is a kernel table; using 9920"; n=9920
+	fi
+	echo "$n"
+}
+# The ip-rule priority. All of p-2..p+1 must stay well clear of the kernel's own
+# rules at 0, 32766 and 32767.
+# The bypass uses p and p+1, the source exemption p-1 and the DNS-probe exemption p-2.
+cfg_bypass_prio()  { cfg_num "$(uci_get bypass_priority)" 9920 3 32000 bypass_priority; }
+cfg_maxfail()   { cfg_num "$(uci_get max_boot_failures)" 3  1 1000  max_boot_failures; }
+cfg_tries()     { cfg_num "$(uci_get verify_tries)"      12 1 1000  verify_tries; }
+cfg_interval()  { cfg_num "$(uci_get verify_interval)"    5 1 3600  verify_interval; }
+cfg_wd_interval() { cfg_num "$(uci_get watchdog_interval)" 10 1 3600 watchdog_interval; }
+cfg_wd_fails()    { cfg_num "$(uci_get watchdog_fails)"     3 1 1000 watchdog_fails; }
+cfg_wd_grace()    { cfg_num "$(uci_get watchdog_grace)"    20 0 3600 watchdog_grace; }
+# Lower bound 1, not 0: `curl -m 0` means NO timeout, so a probe against a dead
+# exit that completes its handshake and then stalls would hang the watchdog for
+# good, with the direct path already closed behind it.
+cfg_wd_timeout()  { cfg_num "$(uci_get watchdog_timeout)"   5 1 120  watchdog_timeout; }
+# After a fall-open the watchdog retries the tunnel on a backoff instead of
+# staying down until somebody power-cycles the router. Set watchdog_retry=0 to
+# keep the old stay-open-forever behaviour.
+cfg_wd_retry()    { local v; v=$(uci_get watchdog_retry); [ -n "$v" ] || v=1; is_true "$v" && echo 1 || echo 0; }
+# Seconds to wait before each retry. The last entry repeats forever, so the
+# default tops out at one attempt every 30 minutes.
+cfg_wd_retry_delays() {
+	local d
+	d=$(uci -q get ziti.main.watchdog_retry_delays 2>/dev/null | tr ',' ' ')
+	[ -n "$d" ] || d="300 600 1200 1800"
+	echo "$d"
+}
 # Probe targets: a UCI list OR a comma/space string. NOT run through the
 # whitespace strip in uci_get -- we need the separators. `uci get` on a list
 # option returns the entries space-joined; commas are normalized to spaces too.
@@ -63,6 +263,13 @@ cfg_wd_probes() {
 	# so at least one probe exercises the upper half, not only 0.0.0.0/1.
 	[ -n "$p" ] || p="1.1.1.1 8.8.8.8 9.9.9.9 208.67.222.222"
 	echo "$p"
+}
+# The name the UDP/53 probe looks up. example.com is reserved by IANA and will
+# not disappear. Only its resolvability matters, never its address.
+cfg_wd_dns_name() {
+	local n; n=$(uci_get watchdog_dns_name)
+	case "$n" in *[!A-Za-z0-9._-]*|"") n="example.com" ;; esac
+	echo "$n"
 }
 
 # ---- DNS integration knobs ----
@@ -75,11 +282,22 @@ cfg_dns_domains() {
 # tunneler puts its resolver at the .2 of the DNS range (100.64.0.2 for the
 # default 100.64.0.0/10) -- it adds exactly that to /etc/resolv.conf on start --
 # and routes it into ziti0. NOT .1 (that is the tun's own local IP).
-cfg_dns_resolver() { local n; n=$(uci_get dns_resolver_ip); [ -n "$n" ] || n="100.64.0.2"; echo "$n"; }
+# Validated: this value is written straight into a dnsmasq `server=` line, and
+# dnsmasq refuses its whole config on a malformed one, which on OpenWRT takes
+# DHCP down with DNS.
+cfg_dns_resolver() {
+	local n; n=$(uci_get dns_resolver_ip)
+	if [ -n "$n" ] && ! is_ipv4 "$n"; then
+		log "config: dns_resolver_ip='$n' is not an IPv4 address; using 100.64.0.2"
+		n=""
+	fi
+	[ -n "$n" ] || n="100.64.0.2"
+	echo "$n"
+}
 
 write_state() { echo "$1" > "$STATE_FILE" 2>/dev/null || true; }
-
-is_ipv4() { echo "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
+mark_fell_open()  { : > "$FELL_OPEN_FILE" 2>/dev/null || true; }
+clear_fell_open() { rm -f "$FELL_OPEN_FILE" 2>/dev/null || true; }
 
 # ---- URL parsing (scheme://host[:port][/path]) ----
 url_host() {
@@ -108,40 +326,81 @@ list_controllers() {
 	done | sort -u
 }
 
-# Resolve a hostname via DNS, bypassing /etc/hosts (busybox nslookup queries the
-# resolver directly). IPv4 answers only, one per line. Bounded so a black-holed
-# DNS server cannot stall boot (preflight is synchronous).
+# The IPv4 nameservers dnsmasq itself forwards to, at most three, one per line:
+# the ones the uplinks handed out (resolv.conf.auto, at its current and older
+# OpenWrt paths) plus any plain server= entries in dnsmasq's own config.
+# Loopback and ZET's resolver are dropped; per-domain `/dom/ip` and `ip#port`
+# entries fall out at the address filter.
+upstream_dns() {
+	local f rip
+	rip=$(cfg_dns_resolver)
+	{
+		for f in /tmp/resolv.conf.d/resolv.conf.auto /tmp/resolv.conf.auto; do
+			[ -r "$f" ] && awk '$1 == "nameserver" {print $2}' "$f"
+		done
+		uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | tr ' ' '\n'
+	} | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | grep -v '^127\.' | grep -vxF "$rip" \
+		| awk '!seen[$0]++' | head -n 3
+}
+
+# Resolve a hostname to IPv4 addresses, one per line, by asking the upstream
+# servers directly. NOT through the system resolver: that is 127.0.0.1, i.e.
+# dnsmasq, which answers from /etc/hosts -- so once a wrong pin was loaded (the
+# controller moved, or a captive portal answered the first lookup) every
+# refresh read the pin back and wrote it again, and preflight failed on every
+# boot for good. Prints nothing when no upstream is known or none answers.
+# Each query is bounded so a black-holed server cannot stall boot (preflight is
+# synchronous).
 resolve_v4() {
-	local h="$1" to=""
+	local h="$1" to="" ns out
 	is_ipv4 "$h" && { echo "$h"; return 0; }
 	command -v timeout >/dev/null 2>&1 && to="timeout 5"
-	$to nslookup "$h" 2>/dev/null \
-		| sed -n '/^Name:/,$p' \
-		| awk '/^Address/ {print $NF}' \
-		| grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+	for ns in $(upstream_dns); do
+		# Every field of every Address line after Name:, so both BusyBox output
+		# formats ("Address: ip" and "Address 1: ip name") yield the address.
+		out=$($to nslookup "$h" "$ns" 2>/dev/null \
+			| sed -n '/^Name:/,$p' \
+			| awk '/^Address/ {for (i = 2; i <= NF; i++) print $i}' \
+			| grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$')
+		[ -n "$out" ] && { echo "$out"; return 0; }
+	done
+	return 1
 }
 
 # ---- /etc/hosts managed block ----
-# Emit the current hosts file with our managed block removed. Handles the
-# power-loss case where a prior write left an orphaned BEGIN with no END: in
-# that case only the stray marker is dropped, never the user's other lines.
+# Emit the current hosts file with our managed block removed. A block is a BEGIN
+# marker followed, later, by an END marker, and only the lines between such a
+# pair are ours. Anything else is the user's and survives: a BEGIN with no END
+# after it (a write cut short by a power loss) loses only the marker line, and a
+# stray END loses only itself, so an END that comes before a trailing BEGIN can no
+# longer make everything after that BEGIN disappear.
 strip_managed_block() {
-	local nb ne
-	nb=$(grep -Fxc "$HOSTS_BEGIN" "$HOSTS_FILE" 2>/dev/null); [ -n "$nb" ] || nb=0
-	ne=$(grep -Fxc "$HOSTS_END"   "$HOSTS_FILE" 2>/dev/null); [ -n "$ne" ] || ne=0
-	if [ "$nb" -ge 1 ] && [ "$ne" -ge 1 ]; then
-		awk -v b="$HOSTS_BEGIN" -v e="$HOSTS_END" '
-			$0==b {skip=1; next} $0==e {skip=0; next} !skip {print}' "$HOSTS_FILE"
-	elif [ "$nb" -ge 1 ]; then
-		grep -vFx "$HOSTS_BEGIN" "$HOSTS_FILE"
-	else
-		cat "$HOSTS_FILE" 2>/dev/null
-	fi
+	[ -r "$HOSTS_FILE" ] || return 0
+	awk -v b="$HOSTS_BEGIN" -v e="$HOSTS_END" '
+		{ l[NR] = $0 }
+		END {
+			i = 1
+			while (i <= NR) {
+				if (l[i] == b) {
+					j = i + 1
+					while (j <= NR && l[j] != e && l[j] != b) j++
+					if (j <= NR && l[j] == e) { i = j + 1; continue }
+					i++; continue
+				}
+				if (l[i] == e) { i++; continue }
+				print l[i]; i++
+			}
+		}' "$HOSTS_FILE"
 }
 
 refresh_hosts() {
-	local base blk out url host ip
-	base=$(mktemp) && blk=$(mktemp) && out=$(mktemp) || { log "refresh-hosts: mktemp failed"; return 1; }
+	local base blk url host ip target tmp
+	if [ -z "$(upstream_dns)" ]; then
+		log "refresh-hosts: no upstream nameserver known; left existing pins in place"
+		return 0
+	fi
+	base=$(mktemp) || { log "refresh-hosts: mktemp failed"; return 1; }
+	blk=$(mktemp) || { rm -f "$base"; log "refresh-hosts: mktemp failed"; return 1; }
 
 	strip_managed_block > "$base"
 
@@ -157,14 +416,34 @@ refresh_hosts() {
 	done > "$blk"
 
 	if [ -s "$blk" ]; then
-		{ cat "$base"; echo "$HOSTS_BEGIN"; cat "$blk"; echo "$HOSTS_END"; } > "$out"
-		cat "$out" > "$HOSTS_FILE" && log "refresh-hosts: pinned $(wc -l < "$blk" | tr -d ' ') controller address(es)"
+		# Write beside the real file and rename over it: a write cut short in place
+		# leaves a truncated /etc/hosts, which is a DNS outage. Through a symlink,
+		# the rename has to land on the target, not replace the link. An unchanged
+		# result is not written at all: this runs on every boot and every retry,
+		# and flash has finite writes.
+		target=$(readlink -f "$HOSTS_FILE" 2>/dev/null); [ -n "$target" ] || target="$HOSTS_FILE"
+		tmp="$target.ziti-guard.$$"
+		if ! { cat "$base"; echo "$HOSTS_BEGIN"; cat "$blk"; echo "$HOSTS_END"; } > "$tmp"; then
+			rm -f "$tmp"
+			log "refresh-hosts: could not write beside $target; left it as it was"
+		elif cmp -s "$tmp" "$target"; then
+			rm -f "$tmp"
+		elif chmod 644 "$tmp" && mv -f "$tmp" "$target"; then
+			log "refresh-hosts: pinned $(wc -l < "$blk" | tr -d ' ') controller address(es)"
+			# dnsmasq caches /etc/hosts and re-reads it only on SIGHUP. Without this
+			# LAN clients kept the old pin; ZET, which reads the file through musl,
+			# did not.
+			killall -HUP dnsmasq >/dev/null 2>&1
+		else
+			rm -f "$tmp"
+			log "refresh-hosts: could not replace $target; left it as it was"
+		fi
 	else
 		# Resolved nothing this run: keep whatever pins already exist rather than
 		# wiping them on a transient DNS blip.
 		log "refresh-hosts: resolved no controllers; left existing pins in place"
 	fi
-	rm -f "$base" "$blk" "$out"
+	rm -f "$base" "$blk"
 	return 0
 }
 
@@ -183,88 +462,724 @@ ctrl_reachable() {
 	done | grep -q ok
 }
 
-# Egress works THROUGH the tunnel? Two independent gates:
-#   1. The 0.0.0.0/1 intercept must actually route 1.1.1.1 via ziti0. Without
-#      this a PARTIAL ZET (connected to the controller but with no routes
-#      installed) would pass on the router's plain WAN uplink -- a false PASS
-#      that leaves LAN clients black-holed while we report "healthy".
-#   2. A well-known TCP/443 endpoint must answer (proves the exit carries data).
-# Optional verify_expect_ip additionally asserts we egressed from the exit.
+# ziti0's own address, empty if the tunnel has none.
+ziti0_addr() {
+	ip -4 -o addr show dev ziti0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1
+}
+
+# HTTPS egress works THROUGH the tunnel? Every probe has to prove its route:
+#   1. Both /1 intercept routes must point at ziti0. Without this a PARTIAL ZET
+#      (connected to the controller but with no routes installed) would pass on
+#      the router's plain WAN uplink.
+#   2. For EACH probe, the kernel's own answer to `ip route get` must be ziti0.
+#      Both /1 routes existing proves nothing about a given packet: a more
+#      specific route or a higher-priority policy rule (normal on GL firmware)
+#      can still send it straight to the WAN, where a direct success would be
+#      certified as the tunnel's. Not limited to the bypassed case. A probe that
+#      is not an IPv4 literal cannot be asked about and is skipped.
+#   3. That probe's TCP/443 endpoint must answer.
+# While the bypass is live an unbound probe would prove the UPLINK works and
+# never the tunnel, so the probe is sourced from ziti0's address, which the p-1
+# exemption sends back to main. A stuck bypass is safe; a wrongly lifted one is
+# not, hence the strictness. Optional verify_expect_ip additionally asserts we
+# egressed from the exit (that one lookup goes by hostname and cannot be
+# route-proved).
+# DNS is a separate question with its own checks: dns_tunnel_ok, local_dns_ok.
 egress_ok() {
-	local expect ip p to ok=0
+	local expect ip p to bind="" src="" from="" ok=0
 	to=$(cfg_wd_timeout)
-	# The wildcard intercept must actually be routing to ziti0, else a partial
-	# ZET (connected but no routes installed) would pass on the plain WAN uplink.
 	if ! wildcard_active; then
 		log "verify: wildcard /1 not routed via ziti0 (intercept absent)"
 		return 1
+	fi
+	if bypass_active; then
+		# Re-assert the exemption first: a ZET restart can give ziti0 a new address,
+		# and a probe from the new one would otherwise be diverted with everything
+		# else and never see the tunnel recover.
+		bypass_exempt || log "verify: could not re-assert the bypass probe exemption"
+		src=$(ziti0_addr)
+		if [ -z "$src" ]; then
+			log "verify: bypass active but ziti0 has no address"
+			return 1
+		fi
+		bind="--interface $src"
+		from="from $src"
 	fi
 	# Healthy if ANY configured probe returns data THROUGH the tunnel. Multiple
 	# targets stop one probe host being down/blocked from false-tripping fallback.
 	for p in $(cfg_wd_probes); do
 		case "$p" in *[!A-Za-z0-9.:-]*|"") continue ;; esac
-		if curl -k -sS -m "$to" -o /dev/null "https://$p/" 2>/dev/null; then ok=1; break; fi
+		# shellcheck disable=SC2086
+		if ! is_ipv4 "$p" || ! ip route get "$p" $from 2>/dev/null | grep -Eq ' dev ziti0( |$)'; then
+			log "verify: probe $p would not leave via ziti0${src:+ from $src}; skipped"
+			continue
+		fi
+		# shellcheck disable=SC2086
+		if curl $bind -k -sS -m "$to" -o /dev/null "https://$p/" 2>/dev/null; then ok=1; break; fi
 	done
 	[ "$ok" = 1 ] || return 1
 	expect=$(cfg_expect_ip)
 	if [ -n "$expect" ]; then
-		ip=$(curl -sS -m "$to" https://api.ipify.org 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$')
+		# shellcheck disable=SC2086
+		ip=$(curl $bind -sS -m "$to" https://api.ipify.org 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$')
 		[ "$ip" = "$expect" ] || { log "verify: egress IP '$ip' != expected '$expect'"; return 1; }
 	fi
 	return 0
 }
 
-# ---- routing / firewall recovery ----
-routes_present() {
-	ip route show 0.0.0.0/1   2>/dev/null | grep -q . && return 0
-	ip route show 128.0.0.0/1 2>/dev/null | grep -q . && return 0
+# Name lookups that go THROUGH the tunnel (UDP/53). The HTTPS probes cannot see
+# a wildcard intercept that carries tcp only: both /1 routes are installed, so
+# every probe passes over the tunnel while every lookup fails, and the exit's
+# resolver is where dnsmasq's upstream queries go too. Each query goes to one
+# probe address, and only if the kernel says that address routes via ziti0.
+# While the bypass is live a destination exemption (p-2, dst kind) steers just
+# that one address back through main for the length of the query, because
+# BusyBox nslookup cannot bind a source address; a probe address that dnsmasq
+# itself forwards to is never used for that, so clients using it are not
+# diverted. That path runs at most once a minute and, when it cannot run or
+# fails, the bypass simply stays: DNS not proved means the bypass is not lifted.
+DNS_PROBE_LAST=0
+dns_tunnel_ok() {
+	local p to name run="" via=0 rc=1 now up
+	to=$(cfg_wd_timeout); name=$(cfg_wd_dns_name)
+	command -v timeout >/dev/null 2>&1 && run="timeout $to"
+	if bypass_active; then
+		via=1
+		now=$(date +%s)
+		[ $((now - DNS_PROBE_LAST)) -ge 60 ] || return 1
+		DNS_PROBE_LAST=$now
+		up=$(upstream_dns)
+	fi
+	for p in $(cfg_wd_probes); do
+		case "$p" in *[!A-Za-z0-9.:-]*|"") continue ;; esac
+		is_ipv4 "$p" || continue
+		if [ "$via" = 1 ]; then
+			echo "$up" | grep -qxF "$p" && continue
+			dns_exempt_add "$p" || continue
+		fi
+		if ip route get "$p" 2>/dev/null | grep -Eq ' dev ziti0( |$)' \
+			&& $run nslookup "$name" "$p" >/dev/null 2>&1; then
+			rc=0
+		fi
+		[ "$via" = 1 ] && dns_exempt_del "$p"
+		[ "$rc" = 0 ] && return 0
+	done
+	log "verify: no DNS answer through the tunnel"
 	return 1
 }
 
-# The actual black-hole condition: a wildcard /1 intercept is installed pointing
-# at ziti0, so ALL client internet is captured by the tunnel. True whenever
-# full-tunnel is live, regardless of whether it was set via the LuCI toggle
-# (ziti.main.tunnel_mode) or directly by an enrolled wildcard identity. This is
-# what the watchdog keys on -- not a UCI flag -- so it cannot be fooled by a
-# full-tunnel that never set the flag.
+# The resolver users actually depend on: dnsmasq on this router. Tested as its
+# own requirement, never inferred from a public resolver answering, because
+# dnsmasq can be stopped or misconfigured while 1.1.1.1 still works, and a
+# network that blocks public UDP/53 can have a perfectly good dnsmasq.
+local_dns_ok() {
+	local to name run=""
+	to=$(cfg_wd_timeout); name=$(cfg_wd_dns_name)
+	command -v timeout >/dev/null 2>&1 && run="timeout $to"
+	if $run nslookup "$name" 127.0.0.1 >/dev/null 2>&1; then return 0; fi
+	log "verify: the local resolver (dnsmasq) did not answer"
+	return 1
+}
+
+# Healthy means all three: HTTPS through the tunnel, DNS through the tunnel, and
+# the local resolver. This is the bar for closing lan->wan and for lifting the
+# bypass; none of the three can stand in for another.
+tunnel_healthy() { egress_ok && dns_tunnel_ok && local_dns_ok; }
+
+# ---- routing / firewall recovery ----
+# Any /1 route that belongs to ziti0. Another VPN may legitimately own its own
+# pair of /1 routes, so the interface decides, never the prefix alone.
+routes_present() { wildcard_any; }
+
+# A COMPLETE wildcard intercept: both /1 halves point at ziti0. This is the
+# bar for declaring the tunnel healthy, and nothing else. Checking only
+# 0.0.0.0/1 would read healthy with a half-installed intercept while
+# 128.0.0.0/1 bypasses the tunnel.
 wildcard_active() {
-	# BOTH halves must be on ziti0. Checking only 0.0.0.0/1 would read healthy
-	# with a half-installed intercept while 128.0.0.0/1 bypasses the tunnel.
 	ip route show 0.0.0.0/1   2>/dev/null | grep -qw ziti0 || return 1
 	ip route show 128.0.0.0/1 2>/dev/null | grep -qw ziti0 || return 1
 	return 0
 }
 
-# Delete every entry for the two /1 prefixes (a crash/respawn cycle can leave
-# duplicates); bounded so a persistent kernel error cannot loop forever.
+# ANY wildcard intercept: EITHER half points at ziti0. This is the black-hole
+# condition and so the bar for needing protection, which is a different
+# question from health and must never be answered with wildcard_active.
+# One /1 alone swallows half of IPv4 into the tunnel -- 0.0.0.0/1 covers
+# 1.1.1.1, 8.8.8.8 and 9.9.9.9 -- so if the watchdog stood down whenever the
+# intercept was incomplete it would lift a working bypass and hand those
+# clients to a dead tunnel. True regardless of whether full-tunnel came from
+# the LuCI toggle (ziti.main.tunnel_mode) or straight from an enrolled
+# wildcard identity: the watchdog keys on routes, not on a UCI flag.
+wildcard_any() {
+	ip route show 0.0.0.0/1   2>/dev/null | grep -qw ziti0 && return 0
+	ip route show 128.0.0.0/1 2>/dev/null | grep -qw ziti0 && return 0
+	return 1
+}
+
+# Delete every ziti0 entry for the two /1 prefixes (a crash/respawn cycle can
+# leave duplicates), and nothing on any other interface; bounded so a persistent
+# kernel error cannot loop forever.
 flush_wildcard_routes() {
 	local p n=0
 	for p in 0.0.0.0/1 128.0.0.0/1; do
-		while ip route show "$p" 2>/dev/null | grep -q .; do
-			ip route del "$p" 2>/dev/null || break
+		while ip route show "$p" 2>/dev/null | grep -qw ziti0; do
+			ip route del "$p" dev ziti0 2>/dev/null || break
 			n=$((n+1)); [ "$n" -gt 20 ] && break
 		done
 	done
 }
 
-ensure_lan_wan() {
-	local i c s d found=0 f
+# ---- fall-open bypass table ----
+# A copy of main with every ziti0 route removed, so LAN clients and the router
+# reach the internet over the real uplink while the tunnel stays up.
+
+#
+# Two slots, used alternately: slot 0 is table t at priority p, slot 1 is table
+# t+1 at priority p+1. A switch fills the standby slot, adds its rule, and only
+# then retires the live one. Flushing the live table in place left a window in
+# which lookups fell through to main and straight back into the dead tunnel.
+# The lower priority number wins, so add-before-delete is seamless whichever
+# way the switch goes.
+bypass_slot_table() { local t; t=$(cfg_bypass_table); echo $((t+$1)); }
+
+# Tables no flush may ever aim at: unspec (0) and the kernel's default, main and
+# local. Checked again right before every flush, independent of the config check,
+# so no later arithmetic slip can turn a bypass cleanup into wiping main.
+table_reserved() {
+	case "$1" in ""|*[!0-9]*) return 0 ;; esac
+	[ "$1" -le 0 ] || { [ "$1" -ge 253 ] && [ "$1" -le 255 ]; }
+}
+bypass_flush() {
+	if table_reserved "$1"; then
+		log "bypass: refusing to flush reserved table '$1'"
+		return 1
+	fi
+	ip route flush table "$1" 2>/dev/null
+	return 0
+}
+bypass_slot_prio()  { local p; p=$(cfg_bypass_prio);  echo $((p+$1)); }
+
+# What this guard itself installed, kept in /tmp (it dies with the routes at
+# reboot, which is exactly when the things it names stop existing): one
+# "<kind> <value>" line per table we claimed, per source exemption and per DNS
+# probe exemption. Ownership is decided from this record plus the exact rule
+# text, never from a priority or a table number alone.
+OWN_FILE="/tmp/ziti-boot-guard.owned"
+own_has()  { grep -Fxq "$1" "$OWN_FILE" 2>/dev/null; }
+own_add()  { own_has "$1" || echo "$1" >> "$OWN_FILE" 2>/dev/null; return 0; }
+own_del()  { [ -f "$OWN_FILE" ] || return 0; grep -Fxv "$1" "$OWN_FILE" > "$OWN_FILE.n" 2>/dev/null; mv -f "$OWN_FILE.n" "$OWN_FILE" 2>/dev/null; return 0; }
+own_list() { awk -v k="$1" '$1 == k {print $2}' "$OWN_FILE" 2>/dev/null; }
+
+# OUR diversion rule for table $1 at priority $2 is present? The full rule text,
+# anchored at both ends: anything else at that priority, or the same lookup with
+# extra selectors, is not ours.
+bypass_rule_present() {
+	ip rule show 2>/dev/null | grep -Eq "^$2:[[:space:]]+from all lookup $1[[:space:]]*\$"
+}
+
+# Delete every copy of our rule for table $1 at priority $2, and nothing else.
+# Loops because a crash/respawn cycle can leave duplicates.
+bypass_rule_del() {
+	local n=0
+	while bypass_rule_present "$1" "$2"; do
+		ip rule del from all lookup "$1" priority "$2" 2>/dev/null || break
+		n=$((n+1)); [ "$n" -gt 20 ] && break
+	done
+}
+
+# May we use table $1 (slot priority $2)? Ours if our rule is live or we claimed
+# it earlier. Otherwise it must be completely unused: no routes in it and no rule
+# of anyone's pointing at it. A populated or referenced table belongs to GL
+# firmware, another VPN, mwan3 or a hand-written setup, and flushing it would
+# destroy that.
+bypass_table_ok() {
+	if table_reserved "$1"; then
+		log "bypass: table $1 is reserved; refusing"
+		return 1
+	fi
+	bypass_rule_present "$1" "$2" && return 0
+	own_has "table $1" && return 0
+	if ip route show table "$1" 2>/dev/null | grep -q .; then
+		log "bypass: table $1 already holds routes that are not ours; refusing to overwrite it"
+		return 1
+	fi
+	if ip rule show 2>/dev/null | grep -Eq "lookup $1([[:space:]]|\$)"; then
+		log "bypass: a rule that is not ours already points at table $1; refusing to use it"
+		return 1
+	fi
+	return 0
+}
+
+# The slot whose rule decides routing right now (0 or 1); fails if neither is
+# present. Both exist briefly mid-switch or after a crash, and slot 0 then wins.
+bypass_live_slot() {
+	local s
+	for s in 0 1; do
+		bypass_rule_present "$(bypass_slot_table "$s")" "$(bypass_slot_prio "$s")" && { echo "$s"; return 0; }
+	done
+	return 1
+}
+
+bypass_active() { bypass_live_slot >/dev/null; }
+
+bypass_live_table() { local s; s=$(bypass_live_slot) && bypass_slot_table "$s"; }
+
+# A REAL default route exists in table $1. "unreachable default" does not match
+# '^default ', which is the point: the terminal guard must not read as success.
+bypass_has_default() {
+	ip route show table "$1" 2>/dev/null | grep -q '^default '
+}
+
+# The routes bypass_fill intends to carry over from main, one normalised line
+# each, sorted. Applied to main AND to a bypass table, so a table is current
+# exactly when the two sets are equal. It drops what the copier skips (ziti0
+# routes, dead or linkdown routes) and what the copier adds itself (the
+# terminal unreachable default; the resolver route is a ziti0 one).
+bypass_route_set() {
+	ip -o route show table "$1" 2>/dev/null \
+		| sed -e 's/\\/ /g' -e 's/[[:space:]][[:space:]]*/ /g' -e 's/ $//' \
+		| grep -v -e ' dev ziti0' -e ' linkdown' -e ' dead' -e '^unreachable default' -e '^$' \
+		| sort
+}
+
+# Does ziti0 have an address, i.e. is there a tunnel whose resolver we must reach?
+ziti0_up() { [ -n "$(ziti0_addr)" ]; }
+
+# ZET's resolver route is present in table $1 (or there is no ziti0 to route to).
+bypass_resolver_ok() {
+	ziti0_up || return 0
+	ip route show table "$1" 2>/dev/null | grep -Eq "^$(cfg_dns_resolver)(/32)? dev ziti0( |\$)"
+}
+
+# Rebuild table $1 from main and return 0 only if the result is complete: every
+# route the copier meant to carry over was added (so the connected LAN route, the
+# gateways, management and VPN routes are all there), the resolver route and the
+# terminal guard were added, the table has a real default, and its route set
+# equals main's. A partial table that merely holds some default would send LAN
+# traffic out of the WAN, so on any doubt the caller keeps what it has.
+# `ip -o` puts a multipath route on ONE line, its nexthops joined by `\`; the
+# backslashes are turned into spaces so every nexthop is re-added, not just the
+# first. A route marked linkdown or dead is skipped, not stripped of the flag:
+# it cannot carry traffic, and copying it would make a table with no working
+# uplink read as having a real default. Only ever called on a standby table.
+bypass_fill() {
+	local t="$1" tmp line m added=0 down=0 failed=0 rip
+	bypass_flush "$t" || return 1
+	tmp=$(mktemp) || { log "bypass: mktemp failed; table $t left empty"; return 1; }
+	ip -o route show table main > "$tmp" 2>/dev/null
+	# Redirected, not piped: the counters have to survive the loop.
+	while IFS= read -r line; do
+		line=$(printf '%s\n' "$line" | sed 's/\\/ /g')
+		case "$line" in
+			"") continue ;;
+			*" dev ziti0"*) continue ;;
+			*" linkdown"*|*" dead"*) down=$((down+1)); continue ;;
+		esac
+		# shellcheck disable=SC2086
+		if ip route add $line table "$t" 2>/dev/null; then
+			added=$((added+1))
+		else
+			failed=$((failed+1))
+			log "bypass: could not copy route into table $t: $line"
+		fi
+	done < "$tmp"
+	rm -f "$tmp"
+	# ZET's resolver lives behind ziti0, and dnsmasq forwards the Ziti domains to
+	# it. Without this route those queries would take the diversion out of the
+	# WAN, where nothing answers for the overlay's names.
+	if ziti0_up; then
+		rip=$(cfg_dns_resolver)
+		if ! ip route add "$rip/32" dev ziti0 table "$t" 2>/dev/null; then
+			failed=$((failed+1))
+			log "bypass: could not route the Ziti resolver $rip via ziti0 in table $t"
+		fi
+	fi
+	# Terminal unreachable default: if the copy somehow lacks a usable default,
+	# traffic gets an instant ICMP unreachable instead of falling through to main
+	# and straight back into the tunnel we are trying to escape. Its metric must
+	# sit ABOVE every copied route, or it outranks a real uplink default (a WAN at
+	# metric 40000 beats nothing at 32765) and rejects traffic over a working
+	# uplink while bypass_has_default still reports success.
+	m=$(ip route show table "$t" 2>/dev/null \
+		| awk '{for (i = 1; i < NF; i++) if ($i == "metric") print $(i+1)}' \
+		| grep -E '^[0-9]+$' | sort -n | tail -n 1)
+	[ -n "$m" ] || m=0
+	m=$((m+10)); [ "$m" -ge 1048576 ] || m=1048576
+	if ! ip route add unreachable default metric "$m" table "$t" 2>/dev/null; then
+		failed=$((failed+1))
+		log "bypass: could not add the terminal unreachable default to table $t"
+	fi
+	log "bypass: table $t: copied $added route(s), skipped $down down, $failed failed"
+	if [ "$failed" -gt 0 ]; then
+		log "bypass: table $t is incomplete ($failed failure(s)); rejecting it"
+		return 1
+	fi
+	if ! bypass_has_default "$t"; then
+		log "bypass: table $t has no real default; rejecting it"
+		return 1
+	fi
+	if [ "$(bypass_route_set main)" != "$(bypass_route_set "$t")" ]; then
+		log "bypass: table $t does not match main (main changed mid-copy?); rejecting it"
+		return 1
+	fi
+	return 0
+}
+
+# Fill the standby slot, validate it, make it live, and only then retire the slot
+# that was live. Returns non-zero WITHOUT touching the live slot if the standby
+# cannot be made live -- a refused table, a failed copy, a failed rule add -- so
+# whatever was routing keeps routing and the caller decides what to do.
+bypass_switch() {
+	local live new nt np ot op s
+	live=$(bypass_live_slot) || live=""
+	case "$live" in 0) new=1 ;; *) new=0 ;; esac
+	nt=$(bypass_slot_table "$new"); np=$(bypass_slot_prio "$new")
+	if [ -z "$live" ]; then
+		# First use: both slots must be ours to take before either is.
+		for s in 0 1; do
+			bypass_table_ok "$(bypass_slot_table "$s")" "$(bypass_slot_prio "$s")" || return 1
+		done
+		own_add "table $(bypass_slot_table 0)"; own_add "table $(bypass_slot_table 1)"
+	else
+		bypass_table_ok "$nt" "$np" || return 1
+		own_add "table $nt"
+	fi
+	if ! bypass_fill "$nt"; then
+		bypass_flush "$nt"
+		return 1
+	fi
+	bypass_rule_present "$nt" "$np" || ip rule add from all lookup "$nt" priority "$np" 2>/dev/null
+	if ! bypass_rule_present "$nt" "$np"; then
+		log "bypass: could not add the rule for table $nt at priority $np"
+		bypass_flush "$nt"
+		return 1
+	fi
+	if [ -n "$live" ]; then
+		ot=$(bypass_slot_table "$live"); op=$(bypass_slot_prio "$live")
+		bypass_rule_del "$ot" "$op"
+		bypass_flush "$ot"
+	fi
+	return 0
+}
+
+# Activate. Returns non-zero, with nothing of ours left behind, if no slot could
+# be made live, so the caller can fall back to the old tear-down.
+bypass_on() {
+	if ! bypass_exempt; then
+		log "bypass: probe exemption not installed (ziti0 address '$(ziti0_addr)'); recovery cannot be detected until it is"
+	fi
+	if bypass_switch; then
+		return 0
+	fi
+	bypass_active || bypass_off
+	return 1
+}
+
+# ---- exemption rules ----
+# Two kinds, both `lookup main` (so back through the tunnel), both recorded in
+# OWN_FILE and matched by exact text:
+#   src: traffic FROM ziti0's address, first choice p-1. How the HTTPS probes
+#        see the tunnel while everything else is diverted.
+#   dst: traffic TO one resolver address, first choice p-2, for the few seconds
+#        a tunnel DNS probe runs. BusyBox nslookup cannot bind a source address,
+#        so the destination is what steers it.
+# Neither priority is fixed: each kind walks a sequence of candidates and takes
+# the first one nobody else holds. See exempt_slots.
+# A rule is "present" only if its exact text is there; a priority that holds
+# anything we did not record is a collision and we install nothing into it.
+exempt_present() {
+	local pat
+	case "$2" in
+		src) pat="from $3" ;;
+		*)   pat="from all to $3" ;;
+	esac
+	ip rule show 2>/dev/null | grep -Eq "^$1:[[:space:]]+$pat(/32)? lookup main[[:space:]]*\$"
+}
+
+# Something sits at priority $1 that our record of kind $2 does not account for.
+exempt_foreign() {
+	local total mine=0 a
+	total=$(ip rule show 2>/dev/null | grep -Ec "^$1:")
+	for a in $(own_list "$2"); do
+		exempt_present "$1" "$2" "$a" && mine=$((mine+1))
+	done
+	[ "$total" -gt "$mine" ]
+}
+
+# The candidate priorities for kind $1, best first. src walks the odd offsets below the
+# bypass priority and dst the even ones, so the two kinds can never collide with each
+# other however far either has to walk.
+#
+# There is more than one because refusing a slot we do not own must not mean abandoning
+# the job it was for. A single foreign rule at the first candidate used to leave the probe
+# exemption uninstalled for good, which left recovery permanently undetectable and the
+# bypass permanently up. Observed live, see the note above this block.
+EXEMPT_SLOTS=6
+exempt_slots() {
+	local p i off
+	p=$(cfg_bypass_prio)
+	case "$1" in src) off=1 ;; *) off=2 ;; esac
+	i=0
+	while [ "$i" -lt "$EXEMPT_SLOTS" ]; do
+		echo $(( p - off - i * 2 ))
+		i=$((i+1))
+	done
+}
+
+# Our rule of kind $1 for address $2, wherever in the sequence it landed.
+exempt_where() {
+	local e
+	for e in $(exempt_slots "$1"); do
+		[ "$e" -ge 1 ] || break
+		exempt_present "$e" "$1" "$2" && { echo "$e"; return 0; }
+	done
+	return 1
+}
+
+# The priority kind $1 may use: the first candidate that is not somebody else's. Fails only
+# when every candidate is foreign, which is a genuinely crowded table and worth saying so.
+exempt_slot() {
+	local e
+	for e in $(exempt_slots "$1"); do
+		[ "$e" -ge 1 ] || break
+		exempt_foreign "$e" "$1" || { echo "$e"; return 0; }
+	done
+	return 1
+}
+
+# Delete our exemption of kind $1 for address $2 wherever it is, and forget it.
+exempt_del() {
+	local e
+	if own_has "$1 $2"; then
+		e=$(exempt_where "$1" "$2") && case "$1" in
+			src) ip rule del from "$2" lookup main priority "$e" 2>/dev/null ;;
+			*)   ip rule del to "$2/32" lookup main priority "$e" 2>/dev/null ;;
+		esac
+	fi
+	own_del "$1 $2"
+}
+
+bypass_exempt_clear() {
+	local a
+	for a in $(own_list src); do exempt_del src "$a"; done
+	for a in $(own_list dst); do exempt_del dst "$a"; done
+}
+
+# Probe exemption. Traffic sourced from ziti0's address keeps using main, i.e.
+# keeps going through the tunnel, which is how we detect that the tunnel
+# recovered without having to un-bypass to find out. bypass_on installs it
+# BEFORE the diversion rule so there is no window in which the watchdog's own
+# probe is diverted; it is re-asserted later because a ZET restart can hand
+# ziti0 a different address and leave the old rule pointing nowhere. Only the
+# address we recorded installing is ever removed.
+bypass_exempt() {
+	local e addr cur have=0
+	addr=$(ziti0_addr)
+	[ -n "$addr" ] || return 1
+	for cur in $(own_list src); do
+		if [ "$cur" = "$addr" ] && exempt_where src "$cur" >/dev/null; then
+			have=1
+		else
+			exempt_del src "$cur"
+		fi
+	done
+	[ "$have" = 1 ] && return 0
+	if ! e=$(exempt_slot src); then
+		log "bypass: every candidate priority for the probe exemption is held by rules that are not ours; probe exemption not installed"
+		return 1
+	fi
+	ip rule add from "$addr" lookup main priority "$e" 2>/dev/null && own_add "src $addr"
+}
+
+# Steer router-originated traffic to $1 back through the tunnel (kind dst).
+dns_exempt_add() {
+	local e
+	if own_has "dst $1" && exempt_where dst "$1" >/dev/null; then return 0; fi
+	if ! e=$(exempt_slot dst); then
+		log "bypass: every candidate priority for the DNS probe is held by rules that are not ours; no tunnel DNS probe"
+		return 1
+	fi
+	ip rule add to "$1/32" lookup main priority "$e" 2>/dev/null || return 1
+	own_add "dst $1"
+}
+dns_exempt_del() { exempt_del dst "$1"; }
+
+# The table is a SNAPSHOT of main taken when we fell open. If the uplink moves
+# while we are bypassed -- a new wifi network, a new DHCP lease, a failover to
+# the modem, a changed next hop for a routed private network -- the snapshot still
+# points at the old gateway and every client black-holes, which is the one
+# outcome this whole file exists to prevent. So the WHOLE set of routes the
+# copier carries over is compared, and the resolver route is checked on its own
+# because it lives only in the table.
+bypass_stale() {
+	local t
+	t=$(bypass_live_table) || return 1
+	[ "$(bypass_route_set main)" != "$(bypass_route_set "$t")" ] && return 0
+	bypass_resolver_ok "$t" || return 0
+	return 1
+}
+
+# Switch to a fresh copy of main if main moved. A copy that fails validation
+# leaves the live table exactly where it is and returns non-zero; the caller
+# decides whether the old table has become a liability.
+bypass_refresh() {
+	bypass_exempt
+	bypass_stale || return 0
+	log "bypass: uplink changed, switching to a fresh copy of main"
+	if ! bypass_switch; then
+		log "bypass: fresh copy rejected; keeping the live table"
+		return 1
+	fi
+	return 0
+}
+
+# Deactivate. Removes only rules of our exact shape, and flushes a table only
+# when our rule for it was there, so a rule or table at the same numbers that
+# belongs to something else is left alone.
+bypass_off() {
+	local s t p
+	for s in 0 1; do
+		t=$(bypass_slot_table "$s"); p=$(bypass_slot_prio "$s")
+		if bypass_rule_present "$t" "$p"; then
+			bypass_rule_del "$t" "$p"
+			bypass_flush "$t"
+		fi
+	done
+	bypass_exempt_clear
+}
+
+# Is a forwarding from $1 to $2 present AND enabled? A forwarding carrying
+# `option enabled '0'` is inert, so counting it as present let a fall-open
+# report that it had restored a path it had not.
+fw_forwarding_on() {
+	local i c s d e
 	c=$(uci -q show firewall 2>/dev/null | grep -c '=forwarding$'); [ -n "$c" ] || c=0
 	i=0
 	while [ "$i" -lt "$c" ]; do
 		s=$(uci -q get "firewall.@forwarding[$i].src"  2>/dev/null)
 		d=$(uci -q get "firewall.@forwarding[$i].dest" 2>/dev/null)
-		[ "$s" = "lan" ] && [ "$d" = "wan" ] && { found=1; break; }
+		e=$(uci -q get "firewall.@forwarding[$i].enabled" 2>/dev/null); [ -n "$e" ] || e=1
+		if [ "$s" = "$1" ] && [ "$d" = "$2" ] && is_true "$e"; then return 0; fi
 		i=$((i+1))
 	done
-	if [ "$found" = 0 ]; then
+	return 1
+}
+
+# The older full-tunnel recipe in the docs adds a firewall rule named
+# block-dns-leak-wan, a REJECT on dnsmasq's upstream queries leaving via WAN.
+# It is right while the tunnel carries traffic and catastrophic after a
+# fall-open: IP connectivity comes back and every lookup is refused. So it is
+# tied to exactly the same moment as lan->wan forwarding. Returns 0 when it
+# changed something, so the caller knows to commit.
+dns_leak_rule() {
+	local want="$1" i c n e changed=1
+	c=$(uci -q show firewall 2>/dev/null | grep -c '=rule$'); [ -n "$c" ] || c=0
+	i=0
+	while [ "$i" -lt "$c" ]; do
+		n=$(uci -q get "firewall.@rule[$i].name" 2>/dev/null)
+		if [ "$n" = "block-dns-leak-wan" ]; then
+			e=$(uci -q get "firewall.@rule[$i].enabled" 2>/dev/null); [ -n "$e" ] || e=1
+			if is_true "$e" && [ "$want" = 0 ]; then
+				uci set "firewall.@rule[$i].enabled=0" 2>/dev/null && changed=0
+			elif ! is_true "$e" && [ "$want" = 1 ]; then
+				uci set "firewall.@rule[$i].enabled=1" 2>/dev/null && changed=0
+			fi
+		fi
+		i=$((i+1))
+	done
+	return $changed
+}
+
+ensure_lan_wan() {
+	fw_lock
+	ensure_lan_wan_locked
+	fw_unlock
+	return 0
+}
+ensure_lan_wan_locked() {
+	local f changed=0
+	if ! fw_forwarding_on lan wan; then
 		f=$(uci add firewall forwarding) || return 1
 		uci set "firewall.$f.src=lan"
 		uci set "firewall.$f.dest=wan"
-		uci commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		uci set "firewall.$f.enabled=1"
+		changed=1
 		log "fall-open: restored lan->wan forwarding"
 	fi
+	dns_leak_rule 0 && { changed=1; log "fall-open: disabled the block-dns-leak-wan rule"; }
+	if [ "$changed" = 1 ]; then
+		uci commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1
+	fi
+	return 0
+}
+
+# The fail-closed step: drop lan->wan so a full tunnel cannot leak straight out
+# of the WAN. It lives HERE, in the watchdog, and not in the LuCI toggle,
+# because removing the only working path to the internet before anything has
+# proved the tunnel carries data is how a mode switch black-holes a router that
+# nobody can then log in to.
+#
+# Two things have to be true first, and the probes only establish one of them.
+# curl from the router takes the OUTPUT path; LAN clients take FORWARD, which
+# needs a forwarding from their zone into the ziti zone. So a healthy probe
+# says the ROUTER reaches the internet through the tunnel, never that a client
+# can. Without lan->ziti in place, closing lan->wan would leave every client
+# rejected by the firewall while the watchdog reported healthy. Only the lan
+# zone is considered: whether any other zone's traffic belongs in the overlay
+# is the operator's decision, not this script's, and a zone we did not close is
+# a zone we cannot have broken.
+#
+# Idempotent and silent once there is nothing left to remove, so it is safe to
+# call on every tick.
+close_lan_wan() {
+	fw_lock
+	close_lan_wan_locked
+	fw_unlock
+	return 0
+}
+close_lan_wan_locked() {
+	local i c s d removed=0
+	if ! fw_forwarding_on lan "$FW_ZONE_NAME"; then
+		return 0
+	fi
+	c=$(uci -q show firewall 2>/dev/null | grep -c '=forwarding$'); [ -n "$c" ] || c=0
+	i=$((c-1))
+	while [ "$i" -ge 0 ]; do
+		s=$(uci -q get "firewall.@forwarding[$i].src"  2>/dev/null)
+		d=$(uci -q get "firewall.@forwarding[$i].dest" 2>/dev/null)
+		if [ "$s" = "lan" ] && [ "$d" = "wan" ]; then
+			uci delete "firewall.@forwarding[$i]" 2>/dev/null && removed=1
+		fi
+		i=$((i-1))
+	done
+	dns_leak_rule 1 && removed=1
+	if [ "$removed" = 1 ]; then
+		uci commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1
+		log "verified: tunnel carries data for clients, removed lan->wan forwarding (fail-closed)"
+	fi
+}
+
+# Capture the log BEFORE tearing down. A failing ZET can emit hundreds of
+# channel/connection errors in one second (503 lines in the 2026-11-28 incident),
+# which rotates everything that explains the failure out of the kernel ring
+# buffer. Keep a de-flooded copy in /tmp so the cause survives. /tmp, not /etc:
+# this runs on every fall-open and flash has finite writes.
+SNAP_FILE="/tmp/ziti-fall-open.log"
+snapshot_log() {
+	{
+		echo "# ziti-boot-guard fall-open snapshot: $(date)"
+		echo "# reason: ${1:-unknown}"
+		echo "# --- de-flooded (repeated per-connection errors removed) ---"
+		logread 2>/dev/null | grep -v -E 'on_channel_send|on_tcp_client_err|queue_edge_message' | tail -n 150
+		echo "# --- flood line counts ---"
+		logread 2>/dev/null | grep -c 'on_channel_send'    | sed 's/^/on_channel_send: /'
+		logread 2>/dev/null | grep -c 'on_tcp_client_err'  | sed 's/^/on_tcp_client_err: /'
+		echo "# --- uplink at fall-open ---"
+		ip -br addr 2>/dev/null
+		ip route show default 2>/dev/null
+	} > "$SNAP_FILE" 2>/dev/null || true
 }
 
 # Tear the tunnel down and put the router back on plain internet. Runs detached
@@ -273,8 +1188,21 @@ ensure_lan_wan() {
 # re-installing its routes, THEN flush, THEN restore forwarding.
 fall_open() {
 	local reason="$1"
+	snapshot_log "$reason"
 	log "FALL-OPEN ($reason): restoring direct internet"
-	pidof ziti-edge-tunnel >/dev/null 2>&1 && "$INIT" stop >/dev/null 2>&1
+	ensure_lan_wan
+	# Preferred path: divert around the tunnel without stopping it, so the
+	# overlay SSH service stays up and the box stays reachable. Only while the
+	# tunnel process is running: with none there is nothing to divert around,
+	# and a bypass for a tunnel that never started (preflight at boot, with the
+	# watchdog disabled) is a snapshot of main that nothing would ever refresh.
+	if zet_running && bypass_on; then
+		log "fall-open: bypass table $(bypass_live_table) active; tunnel left running"
+		write_state "fall-open ($reason): bypass active, tunnel still running"
+		return 0
+	fi
+	log "fall-open: no bypass, tearing the tunnel down instead"
+	{ zet_running || zet_registered; } && "$INIT" stop >/dev/null 2>&1
 	flush_wildcard_routes
 	ensure_lan_wan
 	if routes_present; then
@@ -282,11 +1210,29 @@ fall_open() {
 		flush_wildcard_routes
 	fi
 	if routes_present; then
-		log "FALL-OPEN WARNING: /1 routes still present after teardown -- clients may still black-hole"
+		# A bypass that was already live is the only thing still carrying clients,
+		# so it stays until the wildcard routes are really gone.
+		log "FALL-OPEN WARNING: ziti0 /1 routes still present after teardown -- clients may still black-hole"
 		write_state "fall-open INCOMPLETE ($reason): /1 routes persist"
 	else
+		# Only now is the old bypass, if there was one, safe to remove.
+		bypass_off
 		write_state "fall-open ($reason): on direct internet"
 	fi
+}
+
+# Put the direct path back for good: lan->wan, and the bypass too when no /1
+# route points at ziti0 any more, because a bypass with nothing to divert around
+# and no watchdog to refresh it freezes routing on the uplink of the moment it
+# was built. While an intercept is still live the bypass is the only thing
+# carrying clients past it, so it stays.
+cmd_open_direct() {
+	ensure_lan_wan
+	if bypass_active && ! wildcard_any; then
+		log "open-direct: no tunnel intercept left; lifting bypass table $(bypass_live_table)"
+		bypass_off
+	fi
+	return 0
 }
 
 # ---- failure counter ----
@@ -294,8 +1240,56 @@ read_failures()  { local n; n=$(cat "$FAIL_FILE" 2>/dev/null | grep -E '^[0-9]+$
 bump_failures()  { local n; n=$(read_failures); n=$((n+1)); echo "$n" > "$FAIL_FILE" 2>/dev/null || true; echo "$n"; }
 clear_failures() { rm -f "$FAIL_FILE" 2>/dev/null || true; }
 
+# ---- boot accounting ----
+# Whether THIS boot has been settled, kept in /tmp so a reboot starts it over and
+# a watchdog respawn does not: absent or "pending" = the tunnel has not yet been
+# proved healthy since boot; "counted" = a failure of this boot is already in the
+# counter; "done" = verified once, so every later fall-open is ordinary
+# mid-session recovery and never counts toward max_boot_failures.
+BOOT_STATE_FILE="/tmp/ziti-boot-guard.boot"
+boot_state() { local s; s=$(cat "$BOOT_STATE_FILE" 2>/dev/null); [ -n "$s" ] || s=pending; echo "$s"; }
+boot_state_set() { echo "$1" > "$BOOT_STATE_FILE" 2>/dev/null || true; }
+
+# The boot has been verified: forget earlier failures and stop counting.
+boot_pass() {
+	[ "$(boot_state)" = done ] && return 0
+	boot_state_set done
+	clear_failures
+	log "boot: tunnel verified end to end; boot failure counter cleared"
+}
+
+# A failure of a boot that was never verified. Counts once per boot, and only in
+# full mode. Returns 2 when the count reached max_boot_failures and autostart was
+# disabled (the caller must then stop retrying), 0 otherwise.
+boot_fail_account() {
+	local n max
+	[ "$(cfg_mode)" = "full" ] || return 0
+	case "$(boot_state)" in done|counted) return 0 ;; esac
+	boot_state_set counted
+	n=$(bump_failures); max=$(cfg_maxfail)
+	log "boot: FAIL ($n/$max consecutive boot failures): $1"
+	if [ "$n" -ge "$max" ]; then
+		"$INIT" disable >/dev/null 2>&1
+		clear_fell_open
+		write_state "boot: FAIL x$n -- boot-autostart DISABLED"
+		log "boot: reached $max failures; disabled boot-autostart"
+		return 2
+	fi
+	return 0
+}
+
 # ---- subcommands ----
 cmd_preflight() {
+	# Each preflight settles the question afresh, so a marker left by an earlier
+	# boot (or an earlier mode) cannot send the watchdog after a tunnel that this
+	# boot never asked for.
+	clear_fell_open
+	# Every start begins open. close_lan_wan deletes lan->wan from
+	# /etc/config/firewall, which persists: a clean shutdown puts it back through
+	# ziti-guard's stop, but a power cut -- the normal way a travel router goes
+	# off -- does not, and the next boot would start fail-closed before anything
+	# had proved the tunnel. Only a healthy watchdog tick closes it again.
+	ensure_lan_wan
 	[ "$(cfg_verify)" = 1 ] || { write_state "preflight: verify disabled"; return 0; }
 	[ "$(cfg_mode)" = "full" ] || { write_state "preflight: split mode, no gate"; return 0; }
 
@@ -306,78 +1300,307 @@ cmd_preflight() {
 		return 0
 	fi
 	fall_open "no controller reachable at boot"
+	# A boot that never got the tunnel started counts like one that started it
+	# badly. At the cutoff autostart is off and nothing may retry it.
+	boot_fail_account "no controller reachable at boot"
+	if [ $? -ne 2 ]; then
+		# The init script will not start ZET now. Leave word for the watchdog, or a
+		# router that booted before its uplink associated stays tunnel-less for good.
+		mark_fell_open
+	fi
 	return 1
 }
 
-cmd_verify() {
-	[ "$(cfg_verify)" = 1 ] || { write_state "verify: disabled"; return 0; }
-	[ "$(cfg_mode)" = "full" ] || { write_state "verify: split mode"; return 0; }
+# Seconds to wait before retry number $1 (1-based). The last configured delay
+# repeats for every attempt beyond the end of the list. Each entry is floored at
+# RETRY_MIN: a 0 made retry_at = now and restarted the tunnel on every tick, a
+# fall-open and restart loop against a controller that answers in front of a
+# dead exit.
+RETRY_MIN=60
+retry_delay_for() {
+	local want="$1" i=1 d last=1800
+	for d in $(cfg_wd_retry_delays); do
+		case "$d" in *[!0-9]*|"") continue ;; esac
+		d=$(echo "$d" | sed 's/^0*//'); [ -n "$d" ] || d=0
+		case "$d" in ??????????*) d=1800 ;; esac
+		[ "$d" -ge "$RETRY_MIN" ] || d=$RETRY_MIN
+		last="$d"
+		[ "$i" = "$want" ] && { echo "$d"; return 0; }
+		i=$((i+1))
+	done
+	echo "$last"
+}
 
-	local tries interval i=0
-	tries=$(cfg_tries); interval=$(cfg_interval)
-	while [ "$i" -lt "$tries" ]; do
-		if pidof ziti-edge-tunnel >/dev/null 2>&1 && ctrl_reachable && egress_ok; then
-			clear_failures
-			write_state "verify: PASS (tunnel carries data)"
-			log "verify: tunnel verified end to end; staying fail-closed"
+# Arm the post-fall-open retry backoff. Only meaningful when the tunnel was
+# actually STOPPED: if fall_open took the bypass path ZET is still running and
+# there is nothing to restart. Reads and writes cmd_watchdog's loop variables
+# through ash's dynamic scoping for `local`, so it is only ever correct when
+# called from cmd_watchdog.
+arm_retry() {
+	if [ "$cutoff" = 0 ] && [ "$(cfg_wd_retry)" = 1 ] && ! bypass_active; then
+		fell_open=1
+		mark_fell_open
+		# A retry armed just before the restart that has now failed is still
+		# pending; arming again would skip a step of the backoff.
+		if [ "$retry_at" -gt "$(date +%s)" ]; then
+			log "watchdog: next retry already armed (attempt $attempt)"
 			return 0
 		fi
-		i=$((i+1))
-		sleep "$interval"
-	done
-
-	fall_open "tunnel did not carry data within verification window"
-	local n max
-	n=$(bump_failures); max=$(cfg_maxfail)
-	log "verify: FAIL ($n/$max consecutive boot failures)"
-	if [ "$n" -ge "$max" ]; then
-		"$INIT" disable >/dev/null 2>&1
-		write_state "verify: FAIL x$n -- boot-autostart DISABLED"
-		log "verify: reached $max failures; disabled boot-autostart"
+		attempt=$((attempt+1))
+		delay=$(retry_delay_for "$attempt")
+		retry_at=$(( $(date +%s) + delay ))
+		log "watchdog: will retry the tunnel in ${delay}s (attempt $attempt)"
+	else
+		fell_open=0
+		clear_fell_open
 	fi
+}
+
+# Count a failure toward max_boot_failures if this boot was never verified; sets
+# cmd_watchdog's `cutoff` (dynamic scope, like arm_retry) when that disabled
+# autostart, which ends the retry backoff.
+watchdog_boot_fail() {
+	boot_fail_account "$1"
+	[ $? -eq 2 ] && cutoff=1
+	return 0
+}
+
+# How long the reason to guard has to have been gone, continuously, before the
+# watchdog lifts a bypass outside the guarded branch. A restart of the tunnel
+# (LuCI enroll, identity toggle, mode switch, upgrade, a ziti config change)
+# leaves procd with no instance for as long as preflight takes, and preflight
+# resolves and dials every controller; holding a bypass that diverts around
+# nothing costs nothing, while lifting one in front of a returning dead exit
+# costs clients a full trip of the counter with no internet.
+BYPASS_SETTLE=180
+
+# Why the bypass is no longer needed, on stdout, or failure when it still is.
+# Not "ZET is absent": a respawn or restart proves nothing about the exit, and
+# the guarded branch lifts the bypass the moment a health check passes. Only a
+# reason that does not go away on its own: boot_verify off (no guard at all),
+# the tunnel stopped (procd holds no instance, LuCI's stop marker, or autostart
+# disabled with nothing running), or split mode with the tunnel up and no
+# intercept to divert around.
+bypass_unneeded() {
+	if [ "$(cfg_verify)" != 1 ]; then echo "boot_verify is off"; return 0; fi
+	wildcard_any && return 1
+	if ! zet_registered; then echo "the tunnel is stopped"; return 0; fi
+	if [ -e "$USER_STOP_FILE" ] && ! zet_running; then echo "the tunnel was stopped from LuCI"; return 0; fi
+	if [ "$(cfg_mode)" = split ] && zet_running; then echo "split mode with no intercept"; return 0; fi
 	return 1
 }
 
 # Continuous watchdog. Runs forever as its own procd service (ziti-guard), NOT
 # as a child of the ziti-edge-tunnel service -- so its own fall_open -> $INIT
-# stop cannot kill it. Every interval, in full mode with ZET running, it proves
-# egress still returns data THROUGH the tunnel. After watchdog_fails consecutive
-# failures it falls open (stop ZET, flush /1, restore lan->wan) and STAYS open:
-# it does not auto-restart the tunnel, because re-arming a dead exit would just
-# black-hole the wifi again. The user re-enables from LuCI once the exit is back.
-# This is the mid-session counterpart to the boot-time preflight/verify -- the
-# case where an exit dies while the tunnel is already up (the ZDEW-drops-its-
-# terminator failure) and would otherwise black-hole until a manual stop.
+# stop cannot kill it. Every interval, with ZET running and a /1 intercept on
+# ziti0, it proves egress still returns data THROUGH the tunnel. After
+# watchdog_fails consecutive failures it falls open: onto the bypass table with
+# the tunnel left running, which lifts itself once a probe proves the tunnel
+# carries data again, or, if the bypass cannot be built, by stopping ZET. A
+# tunnel the watchdog stopped, or that preflight refused to start at boot, is
+# restarted on the watchdog_retry_delays backoff, and only once a controller
+# answers over the direct uplink, so a dead exit costs another fall-open, never
+# a black-hole. It is never restarted while autostart is disabled or after the
+# operator stopped it from LuCI. watchdog_retry=0 keeps it stopped until
+# somebody acts. This is the mid-session counterpart to preflight -- the case
+# where an exit dies while the tunnel is already up (the
+# ZDEW-drops-its-terminator failure) and would otherwise black-hole until a
+# manual stop.
 cmd_watchdog() {
-	local interval fails n=0
+	local interval fails n=0 rf=0 fell_open=0 attempt=0 retry_at=0 now delay cutoff=0 boot_deadline
+	local idle_since=0 why
+	# The watchdog is the ONLY thing that reopens lan->wan, which makes its own
+	# death a way to strand every client: full mode leaves them with routes into
+	# a tunnel and no forwarding, and nothing left running to notice. So it
+	# cannot be allowed to exit without putting the direct path back, however it
+	# is killed. Every wait below is a `nap`, which a signal interrupts, so the
+	# trap runs inside procd's 5 s term timeout instead of after a SIGKILL. The
+	# matching cases outside this process -- `ziti-guard stop` and an opkg remove
+	# -- are handled by the init script's service_stopped, which runs after the
+	# watchdog has been killed, and by the package prerm, both of which call
+	# `ziti-boot-guard open-direct`.
+	# The signal trap clears the EXIT one first, so the work is done once, not
+	# twice, inside procd's term timeout.
+	trap 'trap - EXIT; FW_LOCK_WAIT=2; cmd_open_direct; fw_unlock; exit 0' INT TERM
+	trap 'FW_LOCK_WAIT=2; cmd_open_direct; fw_unlock' EXIT
 	log "watchdog: started (interval=$(cfg_wd_interval)s, trip=$(cfg_wd_fails) fails)"
+	# Start open, for the same reason preflight does: a power cut leaves the
+	# previous session's fail-closed in /etc/config/firewall, and preflight does
+	# not run when the tunnel is not set to start. A healthy tick closes it again.
+	ensure_lan_wan
+	# A fresh boot has no state file yet. The boot is verified the first time the
+	# tunnel is proved healthy, and fails if that has not happened by the end of
+	# the verify_tries x verify_interval window that follows the grace period.
+	[ -e "$BOOT_STATE_FILE" ] || boot_state_set pending
+	boot_deadline=$(( $(date +%s) + $(cfg_wd_grace) + $(cfg_tries) * $(cfg_interval) ))
 	# Initial grace: let a just-started ZET connect and install routes before we
-	# start judging it. This subsumes the old one-shot boot verify.
-	sleep "$(cfg_wd_grace)"
+	# start judging it.
+	nap "$(cfg_wd_grace)"
 	while true; do
 		# Re-read interval/fails each tick so UI changes take effect live.
 		interval=$(cfg_wd_interval); fails=$(cfg_wd_fails)
+		# A running tunnel means somebody started it; a LuCI stop marker is stale.
+		if [ -e "$USER_STOP_FILE" ] && zet_running; then rm -f "$USER_STOP_FILE"; fi
 		# Guard whenever a wildcard intercept is actually live -- route-based, not
 		# UCI-flag-based -- so a full-tunnel set up by an enrolled identity (no
 		# tunnel_mode flag) is protected exactly the same as the LuCI toggle.
-		if [ "$(cfg_verify)" = 1 ] && pidof ziti-edge-tunnel >/dev/null 2>&1 && wildcard_active; then
-			if egress_ok; then
+		# wildcard_ANY, not wildcard_active: protection is needed the moment EITHER
+		# /1 points at ziti0. egress_ok still demands both halves to call it healthy,
+		# so a half-withdrawn intercept now fails the check inside the guarded branch
+		# instead of dropping out of it and taking the bypass down with it.
+		if [ "$(cfg_verify)" = 1 ] && zet_running && wildcard_any; then
+			idle_since=0
+			if tunnel_healthy; then
 				[ "$n" -gt 0 ] && log "watchdog: egress recovered"
 				n=0
+				boot_pass
+				# The tunnel carries data again, and we are only on the bypass because
+				# we put us there. Lift it so clients go back through the tunnel.
+				if bypass_active; then
+					log "watchdog: tunnel recovered, lifting bypass table $(bypass_live_table)"
+					bypass_off
+					write_state "recovered: bypass lifted, tunnel carrying traffic"
+				fi
+				# Egress is proven, so and only so may the direct path be closed. In
+				# split mode there is nothing to close.
+				[ "$(cfg_mode)" = "full" ] && close_lan_wan
+				# A tunnel that is carrying data again ends the backoff: the next
+				# failure starts over at the first delay rather than at 30 minutes.
+				if [ "$fell_open" = 1 ] || [ "$attempt" -gt 0 ]; then
+					log "watchdog: tunnel healthy again, backoff reset"
+					fell_open=0; attempt=0; retry_at=0
+				fi
+				clear_fell_open
 			else
 				n=$((n+1))
-				log "watchdog: egress check failed ($n/$fails)"
-				if [ "$n" -ge "$fails" ]; then
+				log "watchdog: health check failed ($n/$fails)"
+				# Already diverted around the tunnel: clients have internet, so there
+				# is nothing to fall open to. Keep the snapshot following the uplink
+				# and keep probing until the tunnel comes back.
+				if bypass_active; then
+					# bypass_refresh returns non-zero when the refilled table came out
+					# with no real default and it therefore lifted the bypass. Ignoring
+					# that return and resetting the counter put clients straight back on
+					# the failed tunnel for another full trip round the counter -- about
+					# 90 s on the defaults -- every time the uplink moved before the new
+					# DHCP default arrived. Tear down instead, now, and leave the counter
+					# alone so the next tick does not have to start from zero.
+					if bypass_refresh; then
+						n=0; rf=0
+					else
+						rf=$((rf+1))
+						if [ "$rf" -ge "$fails" ]; then
+							log "watchdog: bypass could not follow the uplink ($rf tries); tearing the tunnel down"
+							fall_open "bypass refresh found no usable table"
+							n=0; rf=0
+							watchdog_boot_fail "bypass refresh found no usable table"
+							arm_retry
+						else
+							log "watchdog: bypass refresh rejected ($rf/$fails); keeping the live table"
+						fi
+					fi
+				elif [ "$n" -ge "$fails" ]; then
 					fall_open "watchdog: tunnel stopped carrying data mid-session"
 					n=0
-					# Stay open. Next loops see ZET stopped and idle.
+					watchdog_boot_fail "tunnel never carried data after boot"
+					# The retry machinery restarts a STOPPED tunnel. If fall_open took
+					# the bypass path the tunnel is still running, so there is nothing
+					# to restart and no backoff to arm.
+					arm_retry
 				fi
 			fi
 		else
-			# Nothing to guard (split mode, ZET stopped, or verify disabled).
+			# Nothing to probe (split mode, ZET absent or restarting, no intercept
+			# at all, or verify disabled).
 			n=0
+			# A boot whose tunnel never came up inside the verification window is a
+			# failed boot even though no fall-open of the watchdog's own happened.
+			if [ "$(cfg_verify)" = 1 ] && [ "$(cfg_mode)" = "full" ] && [ "$(boot_state)" = pending ] \
+				&& [ "$(date +%s)" -ge "$boot_deadline" ]; then
+				watchdog_boot_fail "tunnel not up within the verification window"
+			fi
+			# A bypass is lifted here only once the reason to guard has been gone for
+			# BYPASS_SETTLE seconds in a row (at once when boot_verify is off). ZET
+			# merely missing -- a respawn after a crash, a restart, a reload -- is not
+			# that: the bypass stays, and keeps following the uplink, until the
+			# guarded branch proves the tunnel healthy again.
+			if bypass_active; then
+				now=$(date +%s)
+				if why=$(bypass_unneeded); then
+					[ "$idle_since" -gt 0 ] || idle_since=$now
+					if [ "$(cfg_verify)" != 1 ] || [ $((now - idle_since)) -ge "$BYPASS_SETTLE" ]; then
+						log "watchdog: $why; lifting bypass table $(bypass_live_table)"
+						bypass_off
+						idle_since=0
+					fi
+				else
+					idle_since=0
+				fi
+			fi
+			if bypass_active && ! bypass_refresh && ! wildcard_any; then
+				# No intercept is live, so main routes nothing into the tunnel and is
+				# a working path; a table that cannot follow the uplink is now the
+				# only thing that could strand clients.
+				log "watchdog: bypass cannot follow the uplink and no intercept is live; lifting it"
+				bypass_off
+				idle_since=0
+			fi
+			# The bypass, while it stays, needs lan->wan as much as main does. Full
+			# mode may have had it removed by close_lan_wan while the tunnel was
+			# healthy, so reaching this branch with the tunnel gone would otherwise
+			# leave clients with routes and no forwarding. Idempotent, so it costs
+			# nothing on the common pass.
+			ensure_lan_wan
+			# The operator stopped the tunnel or turned off its autostart. A
+			# fall-open of ours from before then must not bring it back.
+			if [ "$fell_open" = 1 ] && ! zet_registered \
+				&& { [ -e "$USER_STOP_FILE" ] || ! "$INIT" enabled >/dev/null 2>&1; }; then
+				log "watchdog: tunnel stopped or disabled by the operator; not retrying it"
+				fell_open=0; attempt=0; retry_at=0
+				clear_fell_open
+			fi
+			# We fell open ourselves, so bringing ZET back is ours to do. Only after
+			# the backoff has elapsed, and only when a controller answers over the
+			# CURRENT direct uplink -- refresh_hosts re-resolves it first, because an
+			# uplink address change is exactly what stranded the old pin. If the
+			# restarted tunnel fails again the normal path falls open again, so the
+			# worst case is another fall-open, never a black-hole.
+			# A fall-open from boot happened in preflight, outside this process; pick
+			# it up from its marker. Not when boot-autostart is disabled: a marker
+			# must never undo the max_boot_failures cut-off.
+			if [ "$cutoff" = 0 ] && [ "$fell_open" = 0 ] && [ -e "$FELL_OPEN_FILE" ] \
+				&& [ ! -e "$USER_STOP_FILE" ] && "$INIT" enabled >/dev/null 2>&1; then
+				log "watchdog: tunnel was left stopped by a fall-open at boot; retrying it"
+				fell_open=1
+			fi
+			if [ "$cutoff" = 0 ] && [ "$fell_open" = 1 ] && [ "$(cfg_wd_retry)" = 1 ] && [ "$(cfg_verify)" = 1 ] \
+				&& [ ! -e "$USER_STOP_FILE" ] && "$INIT" enabled >/dev/null 2>&1 && ! zet_registered; then
+				now=$(date +%s)
+				if [ "$now" -ge "$retry_at" ]; then
+					refresh_hosts
+					if ctrl_reachable; then
+						# Arm the NEXT retry before starting. If ZET does not launch, this
+						# branch comes round again next tick, and with the old order it
+						# found retry_at still expired and re-ran start every tick with the
+						# backoff never advancing.
+						attempt=$((attempt+1))
+						delay=$(retry_delay_for "$attempt")
+						retry_at=$(( now + delay ))
+						log "watchdog: controller reachable, restarting the tunnel (attempt $attempt, next in ${delay}s)"
+						write_state "retry: restarting tunnel (attempt $attempt)"
+						"$INIT" start >/dev/null 2>&1
+						nap "$(cfg_wd_grace)"
+					else
+						attempt=$((attempt+1))
+						delay=$(retry_delay_for "$attempt")
+						retry_at=$(( now + delay ))
+						log "watchdog: no controller reachable, next retry in ${delay}s (attempt $attempt)"
+						write_state "retry: no controller, waiting ${delay}s (attempt $attempt)"
+					fi
+				fi
+			fi
 		fi
-		sleep "$interval"
+		nap "$interval"
 	done
 }
 
@@ -407,24 +1630,35 @@ dns_sync() {
 		fi
 	fi
 
-	# Remove our previous per-domain forwards. We own an entry when its TARGET
-	# (the last /-segment) is a Ziti resolver address in 100.64.0.0/10 -- match on
-	# the target IP, NOT a substring of the whole rule, so a user domain that
-	# merely starts with "100.64" is never touched, and a changed resolver IP is
-	# still cleaned. Real upstreams are never in this CGNAT range.
+	# Remove our previous per-domain forwards, and ONLY ours. We used to decide
+	# ownership by looking for a target inside 100.64.0.0/10, on the stated
+	# grounds that "real upstreams are never in this CGNAT range". They are:
+	# Tailscale's MagicDNS is 100.100.100.100, and a travel router is exactly the
+	# sort of box that is also a tailnet node. On a router with noresolv set and
+	# that as its only upstream, starting the tunnel deleted general DNS. So we
+	# now remember what we added, in ziti.main.managed_dns_servers, and delete
+	# that list and nothing else. The one legacy case still cleaned is an entry
+	# whose target is exactly the resolver address we are configured to use,
+	# which is how the entries written before this list existed are retired.
+	for s in $(uci -q get ziti.main.managed_dns_servers 2>/dev/null); do
+		uci del_list "dhcp.@dnsmasq[0].server=$s" 2>/dev/null && changed=1
+	done
+	uci -q delete ziti.main.managed_dns_servers 2>/dev/null
 	for s in $(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null); do
 		t=${s##*/}
-		case "$t" in
-			100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*)
-				uci del_list "dhcp.@dnsmasq[0].server=$s" 2>/dev/null && changed=1 ;;
+		case "$s" in
+			/*/*) [ "$t" = "$rip" ] && uci del_list "dhcp.@dnsmasq[0].server=$s" 2>/dev/null && changed=1 ;;
 		esac
 	done
 
-	# Add a fresh per-domain forward for each configured domain.
+	# Add a fresh per-domain forward for each configured domain, recording each
+	# one so the next run can retire exactly what it created.
 	for d in $domains; do
 		case "$d" in *[!A-Za-z0-9._-]*|"") continue ;; esac
 		uci add_list "dhcp.@dnsmasq[0].server=/$d/$rip" 2>/dev/null && changed=1
+		uci add_list "ziti.main.managed_dns_servers=/$d/$rip" 2>/dev/null
 	done
+	uci commit ziti
 
 	if [ "$changed" = 1 ]; then
 		uci commit dhcp
@@ -438,9 +1672,10 @@ dns_sync() {
 
 case "${1:-}" in
 	refresh-hosts) refresh_hosts ;;
+	open-direct)   cmd_open_direct ;;
 	preflight)     cmd_preflight ;;
-	verify)        cmd_verify ;;
 	watchdog)      cmd_watchdog ;;
 	dns-sync)      dns_sync ;;
-	*) echo "usage: ziti-boot-guard {refresh-hosts|preflight|verify|watchdog|dns-sync}" >&2; exit 2 ;;
+	bypass-active) bypass_active ;;
+	*) echo "usage: ziti-boot-guard {refresh-hosts|preflight|watchdog|dns-sync|open-direct|bypass-active}" >&2; exit 2 ;;
 esac

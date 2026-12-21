@@ -11,7 +11,7 @@ The maintainer runs the steps below by hand. Nothing in the CI workflow generate
 
 ## What you are setting up
 
-- A signed feed at `https://<github-user>.github.io/<repo-name>/` with per-arch subdirs:
+- A signed feed at `https://openziti.io/ziti-openwrt/` with per-arch subdirs:
   - `aarch64_cortex-a53/` -- vanilla OpenWRT 23.05 builds (mvebu, generic ARM SBCs).
   - `aarch64_cortex-a53_neon-vfpv4/` -- same binaries, repacked control tag for GL.iNet QSDK firmware
     (GL-BE3600, GL-MT6000, etc.).
@@ -20,12 +20,13 @@ The maintainer runs the steps below by hand. Nothing in the CI workflow generate
 
 ## Step 1 -- Push the project repo to GitHub
 
-If the repo is not already on GitHub, create it. Use whatever name you like; substitute it for `<repo-name>`
-below. The GitHub user/org that owns it is `<github-user>`.
+This is already done for the project feed: the repo is `openziti/ziti-openwrt` and the feed is live. The
+steps below are kept for anyone standing up their own feed from this tree -- substitute your own owner and
+repo name throughout.
 
 ```bash
 # from the project root, after creating an empty repo on github.com
-git remote add origin git@github.com:<github-user>/<repo-name>.git
+git remote add origin git@github.com:openziti/ziti-openwrt.git
 git push -u origin main
 ```
 
@@ -79,7 +80,7 @@ git commit -m "Add usign public key for the openwrt-openziti feed"
 The publish job also copies `docs/pub.key` to the feed root at deploy time so end users can fetch it directly:
 
 ```
-https://<github-user>.github.io/<repo-name>/pub.key
+https://openziti.io/ziti-openwrt/pub.key
 ```
 
 This means there are two ways to obtain the key (repo blob URL or feed root URL); both serve the same bytes.
@@ -95,16 +96,33 @@ After the first successful run:
 2. Source: **Deploy from a branch**, branch `gh-pages`, folder `/`.
 3. Save.
 
-Pages will then serve `https://<github-user>.github.io/<repo-name>/`.
+Pages serves the feed from `https://<owner>.github.io/ziti-openwrt/`. The openziti org has a custom domain, so
+that path 301-redirects to `openziti.io`, and every URL a device is given must name `openziti.io` directly. See
+the warning in Step 6.
 
 ## Step 6 -- (Optional) Custom domain
 
 If you have a domain you want to point at the feed, configure it under **Settings -> Pages -> Custom domain**.
-Add the matching DNS records (`CNAME` to `<github-user>.github.io.`) at your registrar. Pages provisions a
+Add the matching DNS records (`CNAME` to `openziti.github.io.`) at your registrar. Pages provisions a
 Let's Encrypt cert automatically.
 
-If you take this path, also update `BASE_URL` in `.github/workflows/publish-feed.yml` (or override it with a
-repo variable) so `feed-info.json` records the user-facing URL.
+If you take this path, you **must** also update `BASE_URL` in `.github/workflows/publish-feed.yml` (or override
+it with a repo variable). This is not cosmetic. `BASE_URL` is substituted into the feed landing page, so it
+becomes the `src/gz` line and the `wget pub.key` command that every user copies onto their router.
+
+Once a custom domain is set, GitHub answers the old `<owner>.github.io/<repo>/...` path with a 301 to the custom
+domain **over plain http**. OpenWRT's `wget` is `uclient-fetch`, and it **segfaults** on an https -> http
+downgrade redirect rather than following it. `opkg update` then reports:
+
+```text
+* xsystem: wget: Child killed by signal 11.
+* opkg_download: Failed to download .../Packages.gz, wget returned -1.
+```
+
+The failure is silent in practice: `opkg update` carries on and succeeds for every other feed, so the only
+symptom a user sees is `opkg install ziti-edge-tunnel` claiming the package is unknown. Signing and key trust
+are unaffected -- the fetch dies long before any signature is checked. Always point devices at the custom
+domain directly.
 
 ## Step 7 -- Trigger the first run, verify the deploy
 
@@ -119,40 +137,43 @@ Watch the run. The three jobs (`build-sdk` matrix, `build-router` matrix, `publi
 Verify by hand:
 
 ```bash
-curl -fsSL https://<github-user>.github.io/<repo-name>/feed-info.json
-curl -fsSLI https://<github-user>.github.io/<repo-name>/aarch64_cortex-a53/Packages.gz
-curl -fsSLI https://<github-user>.github.io/<repo-name>/aarch64_cortex-a53_neon-vfpv4/Packages.gz
-curl -fsSLI https://<github-user>.github.io/<repo-name>/x86_64/Packages.gz
-curl -fsSL  https://<github-user>.github.io/<repo-name>/pub.key
+curl -fsSL https://openziti.io/ziti-openwrt/feed-info.json
+curl -fsSLI https://openziti.io/ziti-openwrt/aarch64_cortex-a53/Packages.gz
+curl -fsSLI https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4/Packages.gz
+curl -fsSLI https://openziti.io/ziti-openwrt/x86_64/Packages.gz
+curl -fsSL  https://openziti.io/ziti-openwrt/pub.key
 ```
 
 All five should return 200 and (for the `Packages.gz` ones) a non-trivial `Content-Length`.
 
 ## Step 8 -- Document the public URLs
 
-End users need to know which subdirectory matches their device. Confirm and update the placeholders in
-`docs/feed-hosting.md`, `docs/installing.md`, and `docs/install-gl-inet.md` once your `<github-user>` and
-`<repo-name>` are settled. The public URLs look like:
+End users need to know which subdirectory matches their device. `docs/feed-hosting.md`,
+`docs/installing.md` and `docs/install-gl-inet.md` all carry the live URLs already. They are:
 
 | Device class | URL |
 |---|---|
-| Vanilla OpenWRT 23.05, aarch64 (mvebu, generic) | `https://<github-user>.github.io/<repo-name>/aarch64_cortex-a53/` |
-| GL.iNet QSDK (GL-BE3600, GL-MT6000, ...) | `https://<github-user>.github.io/<repo-name>/aarch64_cortex-a53_neon-vfpv4/` |
-| Vanilla OpenWRT 23.05, x86_64 / QEMU | `https://<github-user>.github.io/<repo-name>/x86_64/` |
-| Public key (any device) | `https://<github-user>.github.io/<repo-name>/pub.key` |
+| Vanilla OpenWRT 23.05, aarch64 (mvebu, generic) | `https://openziti.io/ziti-openwrt/aarch64_cortex-a53/` |
+| GL.iNet QSDK (GL-BE3600, GL-MT6000, ...) | `https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4/` |
+| Vanilla OpenWRT 23.05, x86_64 / QEMU | `https://openziti.io/ziti-openwrt/x86_64/` |
+| Public key (any device) | `https://openziti.io/ziti-openwrt/pub.key` |
 
 End-user CLI form:
 
 ```sh
 mkdir -p /etc/opkg/keys
-curl -fsSL https://<github-user>.github.io/<repo-name>/pub.key -o /tmp/pub.key
-KEYID=$(usign -F -p /tmp/pub.key)
-mv /tmp/pub.key /etc/opkg/keys/$KEYID
-
-echo "src/gz openziti https://<github-user>.github.io/<repo-name>/aarch64_cortex-a53_neon-vfpv4" \
-    >> /etc/opkg/customfeeds.conf
-opkg update
-opkg install ziti-edge-tunnel luci-app-ziti ziti-router
+wget -qO /tmp/pub.key https://openziti.io/ziti-openwrt/pub.key
+KEYID=$(usign -F -p /tmp/pub.key 2>/dev/null)
+if [ "$KEYID" = "c3a0da17dfbd6dba" ]; then
+  mv /tmp/pub.key /etc/opkg/keys/$KEYID
+  echo "src/gz openziti https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4" \
+      >> /etc/opkg/customfeeds.conf
+  opkg update
+  opkg install ziti-edge-tunnel luci-app-ziti ziti-router
+else
+  echo "KEY CHECK FAILED (got '$KEYID'). Nothing was installed."
+  rm -f /tmp/pub.key
+fi
 ```
 
 ## Decisions baked into this pipeline

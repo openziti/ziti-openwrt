@@ -27,6 +27,13 @@ var callRemove = rpc.declare({
 	expect: { }
 });
 
+var callSetEnabled = rpc.declare({
+	object: 'ziti',
+	method: 'set_identity_enabled',
+	params: [ 'name', 'enabled' ],
+	expect: { }
+});
+
 return view.extend({
 	handleSaveApply: null,
 	handleSave:      null,
@@ -57,10 +64,30 @@ return view.extend({
 		});
 	},
 
+	doSetEnabled: function (name, enabled) {
+		return callSetEnabled(name, enabled).then(function (res) {
+			if (res && res.error) {
+				ui.addNotification(null,
+					E('p', {}, _('Could not change %q: %s').format(name, res.error.message || res.error.code)),
+					'danger');
+				return;
+			}
+			location.reload();
+		}).catch(function (e) {
+			ui.addNotification(null,
+				E('p', {}, _('Could not change %q: %s').format(name, e.message || e)), 'danger');
+		});
+	},
+
 	doRemove: function (name) {
 		if (!confirm(_('Delete identity %q? This is irreversible.').format(name)))
 			return;
-		return callRemove(name).then(function () {
+		return callRemove(name).then(function (res) {
+			if (res && res.error) {
+				ui.addNotification(null,
+					E('p', {}, _('Remove failed: %s').format(res.error.message || res.error.code)), 'danger');
+				return;
+			}
 			location.reload();
 		}).catch(function (e) {
 			ui.addNotification(null, E('p', {}, _('Remove failed: %s').format(e.message || e)), 'danger');
@@ -100,6 +127,11 @@ return view.extend({
 					E('td', { 'class': 'td' }, it.file || ''),
 					E('td', { 'class': 'td' }, it.enabled ? _('yes') : _('no')),
 					E('td', { 'class': 'td' }, [
+						E('button', {
+							'class': 'btn cbi-button ' + (it.enabled ? 'cbi-button-reset' : 'cbi-button-positive'),
+							'click': ui.createHandlerFn(self, 'doSetEnabled', it.name, !it.enabled)
+						}, it.enabled ? _('Disable') : _('Enable')),
+						' ',
 						E('button', {
 							'class': 'btn cbi-button cbi-button-remove',
 							'click': ui.createHandlerFn(self, 'doRemove', it.name)

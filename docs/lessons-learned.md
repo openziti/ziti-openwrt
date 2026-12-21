@@ -275,9 +275,12 @@ Two lessons worth carrying:
   the plugin", not "the app is broken". `/etc/init.d/rpcd restart` plus clearing `/tmp/luci-indexcache.*` fixes it.
 
 A related time sink: chasing the UI on the wrong port. GL's nginx owns `:80` and serves `/cgi-bin/` via `fcgiwrap`,
-so LuCI is on the normal port, but the nginx config never mentions LuCI by name. Grepping for `luci` under
-`/etc/nginx/` finds nothing and invites the wrong conclusion that LuCI is only on uhttpd's `:8080`/`:8443`. Grep for
-`location` and `fastcgi_pass` instead.
+so the LuCI pages load on the normal port. They do not work there. The nginx config has no `/ubus` location, so every
+RPC call a page makes fails with "No related RPC reply", and the app looks broken when it is not.
+`http://192.168.8.1:8080/cgi-bin/luci`, uhttpd directly, is the entry point that works (confirmed live again on
+2026-12-21). The nginx config never mentions LuCI by name either, so grepping for `luci` under `/etc/nginx/` finds
+nothing and tells you nothing. Grep for `location` and `fastcgi_pass` to see what nginx actually routes, and check
+for a `/ubus` location before trusting a port.
 
 ## The controller's bypass route quietly un-tunnels anything sharing its IP
 
@@ -298,6 +301,62 @@ tunneled. Reach co-located services by Ziti name instead, since name-based inter
 And when the overlay "drops" one destination, run `ip route get` before reading a single log line. In this case the
 log was actively misleading: `on_tcp_client_err ... err=-14` (lwIP `ERR_RST`) appeared hundreds of times and had
 nothing to do with the failure -- it was the watchdog's own probe connections.
+
+## What a second OpenWRT Ziti stack taught us
+
+Late November we compared our package against `pipzic/openwrt-ziti-stack`, an Apache-2.0 fork of this repo that had
+gone its own way (master `4c9f361`, r32, 2026-11-23). It had already solved problems we were still having, and it
+is the second time in this project that looking at someone else's OpenWRT port first would have saved real time.
+
+The big one was how to fall open. Our watchdog fell open by stopping ZET and flushing its routes. That gives the
+clients their internet back and, in the same move, kills the overlay SSH service, the only remote way into the box,
+at the one moment we most need to look at it (buildlog Incident 5). pipzic r14 never stops the tunnel. It copies the
+main routing table without the tunnel routes into a table of its own and points everything at it with one `ip rule`.
+Falling open and recovering are each a single command, no process restarts, nothing to re-enroll. We took the shape
+and built our own (`f42827a`): table 9920, terminated by an `unreachable default` so a bad copy fails fast instead of
+falling back into the dead tunnel, plus a 9919 rule so the watchdog's own probe still goes through the tunnel and can
+see it recover. The general lesson is that a safeguard has to leave you able to diagnose what it protected you from.
+One that restores service by removing your access is only half a safeguard.
+
+The rest of what we found, in the order we ranked it for adoption:
+
+- **Probe the fabric, not the internet.** Our `egress_ok` curls public endpoints through the tunnel, so a healthy
+  fabric with a sick exit reads as a total failure and we fall open when we did not need to. Their probes test the
+  overlay itself. Not adopted yet.
+- **Move the Ziti DNS range off `100.64.0.0/10`.** They use `198.18.0.0/16`. `100.64/10` is shared address space
+  that other things on a travel router also use; we have already been bitten once by Tailscale's `100.100.100.100`
+  in exactly that range, when `dns-sync` was deleting every dnsmasq upstream it found there. Waiting on the dnsmasq
+  rebind test (backlog E1) before switching.
+- **Patch the dependencies, not just ZET.** OpenWRT's `patches/` only reaches the ZET tree, while `ziti-sdk-c` and
+  `tlsuv` arrive later through CMake `FetchContent`. They apply patches after configure, and each apply is followed
+  by a `grep` for a line the patch adds, so a dependency bump that moves the code fails the build instead of quietly
+  dropping the fix. We adopted the mechanism and their five patches verbatim (`c4e1e35`, see
+  `package/ziti-edge-tunnel/patches-deps/README.md`). What each one is for:
+  - `tlsuv/010-controller-user-timeout` sets `TCP_USER_TIMEOUT` to 15 s on the controller connection. TCP
+    keepalive does not fire while sent data is still unacknowledged, so on a black-holed path, which is what a
+    travel router sees when the uplink changes under it, the connection could hang far longer than any probe
+    interval. The user timeout aborts it so the SDK reconnects.
+  - `ziti-edge-tunnel/010-syslog-log-levels` sends ZET's log through `syslog` with each line's own priority.
+    Under procd all of stderr is logged as `err`, which made every INFO line look like a failure in `logread`.
+  - `ziti-sdk-c/010` and `020` demote two messages from WARN to DEBUG: data arriving for a connection that has
+    already closed. That is normal with data in flight at close, and at WARN it is the same kind of per-connection
+    noise that rotated the evidence out of the ring buffer in Incident 5.
+  - `ziti-sdk-c/030-libuv-before-1.50` guards a `uv_thread_setname` call that 23.05's libuv 1.48 does not have. It
+    looked optional and is load-bearing on 23.05 (backlog B2).
+- **Retire `/etc/hosts` pinning** in favour of dnsmasq rules in a `ziti-fabric.conf`. Our pins work, but they are a
+  file we rewrite on every start and the source of a stale-IP failure we had to build `refresh-hosts` to clean up.
+  Not adopted yet.
+- **Drop full and split modes entirely.** Theirs has no mode switch: what the tunnel intercepts is decided by the
+  services the identity can dial, which is how OpenZiti already works. Our own watchdog came to the same conclusion
+  from the other side, keying on the live `ziti0` routes rather than the UCI flag because the device's full tunnel
+  arrived from the controller, not the toggle. The mode flag now decides only the boot preflight and whether the
+  watchdog may fail closed, and the mismatch between the two is the source of the misleading
+  `preflight: split mode, no gate` status. Not adopted yet; it is the largest change on the list.
+
+The notes from the comparison itself lived in an untracked scratch directory, `cmp-pipzic/`, that was not available
+when this section was written in December. It is reconstructed from the ranked list in `docs/openwrt-backlog.md`,
+the A1 design there, the patch headers and the commits that adopted them. Anything that was only in those notes is
+not here.
 
 ## Outstanding TODOs (post-build)
 

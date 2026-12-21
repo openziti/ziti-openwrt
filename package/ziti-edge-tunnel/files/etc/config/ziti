@@ -12,28 +12,43 @@ config ziti 'main'
 	option enabled '1'
 	option log_level 'INFO'
 	# Boot safeguards for FULL-tunnel mode. When boot_verify=1 the router will,
-	# on every boot in full mode: refresh controller pins in /etc/hosts, refuse
-	# to start the tunnel if no controller is reachable, and after start verify
-	# egress actually returns data -- falling back to direct internet on any
-	# failure so the wifi never black-holes. Ignored in split mode.
+	# on every boot in full mode: put direct LAN->WAN forwarding back, refresh
+	# controller pins in /etc/hosts and refuse to start the tunnel if no
+	# controller is reachable. After start the watchdog (ziti-guard service)
+	# checks that HTTPS and DNS actually work through the tunnel, falling back to
+	# direct internet on any failure so the wifi never black-holes. Direct
+	# LAN->WAN is removed only by a watchdog check that has just passed.
+	# boot_verify=0 turns all of this off: no gate, no watchdog checks, and
+	# never fail-closed. Ignored in split mode, except that the watchdog still
+	# guards a wildcard intercept that an enrolled identity installs on its own.
 	option boot_verify '1'
-	# After this many consecutive failed boots, boot-autostart is disabled.
+	# A boot fails when the tunnel is not proved healthy within
+	# watchdog_grace + verify_tries * verify_interval seconds of the watchdog
+	# starting, or falls open before it is. After this many consecutive failed
+	# boots, boot-autostart is disabled and the watchdog stops retrying; a boot
+	# that verifies clears the count.
 	option max_boot_failures '3'
 	# Optional: pin the expected egress IP (your exit endpoint's public IP). If
-	# set, verification also asserts traffic left from there, proving it tunneled
-	# rather than leaked to the local uplink. Leave empty to skip the assertion.
+	# set, every health check also asserts traffic left from there, proving it
+	# tunneled rather than leaked to the local uplink. Leave empty to skip it.
 	# option verify_expect_ip '203.0.113.10'
-	# Post-start verification window: verify_tries * verify_interval seconds.
+	# Boot verification window, after watchdog_grace: verify_tries *
+	# verify_interval seconds (default 60).
 	# option verify_tries '12'
 	# option verify_interval '5'
-	# Continuous watchdog (ziti-guard service): in full mode it re-checks egress
-	# through the tunnel every watchdog_interval seconds and, after watchdog_fails
-	# consecutive failures, falls back to direct internet -- so an exit that dies
-	# mid-session cannot black-hole the wifi. watchdog_grace delays the first
-	# check after a (re)start so ZET has time to connect.
+	# Continuous watchdog (ziti-guard service): while a wildcard intercept is
+	# live it re-checks the tunnel every watchdog_interval seconds and, after
+	# watchdog_fails consecutive failures, falls back to direct internet -- so an
+	# exit that dies mid-session cannot black-hole the wifi. watchdog_grace delays
+	# the first check after a (re)start so ZET has time to connect.
 	# option watchdog_interval '10'
 	# option watchdog_fails '3'
 	# option watchdog_grace '20'
+	# When a fall-open had to stop the tunnel, retry it after these delays in
+	# seconds (the last repeats; each is at least 60). Never while autostart is
+	# disabled or after a Stop from LuCI. watchdog_retry '0' turns retries off.
+	# option watchdog_retry '1'
+	# option watchdog_retry_delays '300 600 1200 1800'
 	# --- OpenZiti DNS integration (optional; bulletproof by design) ---
 	# dnsmasq ALWAYS keeps its own direct default resolver. These options only
 	# ADD per-domain forwarding of the named domains to ZET's resolver. If ZET is

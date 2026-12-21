@@ -271,6 +271,12 @@ uci commit dhcp
 By default LAN->WAN forwarding exists, so if ZET dies clients silently fall back to the local Wi-Fi and leak your real
 location. Delete lan->wan forwarding so clients get internet ONLY through the tunnel. The router itself keeps WAN via
 its own zone output (that is how ZET reaches the AWS underlay), so this does not break the control channel.
+
+With the packages installed, do NOT do this by hand. The `ziti-guard` watchdog applies this step itself (section
+4b.2): it removes lan->wan and enables the DNS-leak rule below only while `tunnel_mode=full`, only after a probe has
+proved the tunnel carries data, and only when a lan->ziti forwarding exists, and it puts both back on every
+fall-open. A hand-deleted lan->wan is restored by the first fall-open anyway. The manual recipe below is how the
+step works and what to use on a box without the packages.
 ```
 # identify the src=lan dest=wan forwarding BEFORE deleting -- read its index from this listing:
 uci show firewall | grep -E "forwarding\[[0-9]+\]\.(src|dest)="
@@ -299,7 +305,9 @@ uci commit firewall
 ```
 Because the rule is scoped to the `wan` zone it fires ONLY when the query would actually leave via WAN: tunnel up,
 1.1.1.1 routes via ziti0 (not the wan zone) so the rule never matches and DNS flows through the tunnel as intended;
-tunnel down, it blocks the leak. No dynamic toggling. Add one `dest_ip` per resolver if you configure more than one.
+tunnel down, it blocks the leak. Add one `dest_ip` per resolver if you configure more than one. On a box running the
+packages the guard does toggle this rule, by its name `block-dns-leak-wan`: it is disabled on every fall-open (left
+on, it would refuse every lookup once traffic goes direct) and re-enabled together with the forwarding delete.
 
 Coupling with the controller-bootstrap fix (risk 6.1): do NOT generalize this to a blanket "reject all :53 via wan"
 -- the router itself may still need WAN DNS to resolve the controller at boot. Keep it scoped to the public
@@ -369,34 +377,61 @@ scenario you hit when you power the box on in the field.
 
 ## 4b. Packaged safeguards (what the init + LuCI app now automate)
 
-Sections 4.2b-4.7 are the manual understanding. The `ziti-edge-tunnel` package (1.18.1, PKG_RELEASE 4) and
+Sections 4.2b-4.7 are the manual understanding. The `ziti-edge-tunnel` package (1.18.1, PKG_RELEASE 9) and
 `luci-app-ziti` now automate the load-bearing parts. The hard rule behind all of it: the wifi/internet -- and
 especially DNS -- must NEVER stop. Every failure path falls OPEN to plain direct internet; fail-closed is only ever
 the result of a SUCCESSFUL verification. The logic lives in `/usr/libexec/ziti-boot-guard`.
 
 ### 4b.1 Boot preflight + `/etc/hosts` pin refresh
-On start (full mode), the init runs `ziti-boot-guard preflight` BEFORE launching ZET:
+On start, when UCI says `tunnel_mode=full`, the init runs `ziti-boot-guard preflight` BEFORE launching ZET. In
+split mode it records `preflight: split mode, no gate` and starts ZET without the check; the watchdog in 4b.2 still
+guards whatever intercept comes up, because it keys on routes, not on the UCI flag.
 - `refresh-hosts` re-resolves EVERY controller (`ztAPI` + `ztAPIs[]`) across all enabled identities via direct DNS
-  (busybox `nslookup`, bypassing `/etc/hosts`) and rewrites a marker-delimited managed block in `/etc/hosts`. This
-  cleans stale pins -- a changed controller IP otherwise blocks ZET from ever connecting. It also runs on enroll.
+  (busybox `nslookup`, bypassing `/etc/hosts`) and maintains a marker-delimited managed block in `/etc/hosts`,
+  writing the file only when that block changes and sending dnsmasq a HUP when it does. This cleans stale pins --
+  a changed controller IP otherwise blocks ZET from ever connecting. It also runs on enroll.
 - It then confirms a controller is reachable on the current uplink. If not, it falls open (restores `lan->wan`,
   flushes any stray `/1` routes) and does NOT start ZET -- so the `/1` routes never install when the tunnel cannot
   work. A dead controller or captive portal can no longer black-hole the wifi.
 - A failure counter (`/etc/ziti/autostart-failures`) disables boot-autostart after `max_boot_failures` (3). The last
   verdict shows in LuCI status as a "Last boot check" row (`guard_state`, `boot_failures`).
+- Every boot starts on the direct path. Fail-closed is an edit to `/etc/config/firewall` and survives a reboot, so
+  a power cut while fail-closed would otherwise bring the router back with no `lan->wan` and no proof the tunnel
+  works. Preflight and the watchdog both restore `lan->wan` unconditionally at start, before any check and in
+  either mode; only a healthy tick closes it again.
 
 ### 4b.2 Continuous resilience watchdog (`ziti-guard` service)
 `/etc/init.d/ziti-guard` is a SEPARATE procd service running `ziti-boot-guard watchdog`. It is intentionally not a
-child of the ziti-edge-tunnel service: its own fall-open calls `/etc/init.d/ziti-edge-tunnel stop`, which would kill
-a child instance mid-teardown -- so it must outlive that stop.
-- Trigger is ROUTE-BASED: it guards whenever `0.0.0.0/1` is actually routed via `ziti0` (full-tunnel live),
-  independent of any `tunnel_mode` UCI flag -- because this device's full-tunnel comes from an enrolled wildcard
+child of the ziti-edge-tunnel service: the fallback teardown calls `/etc/init.d/ziti-edge-tunnel stop`, which would
+kill a child instance mid-teardown -- so it must outlive that stop.
+- Trigger is ROUTE-BASED: it guards whenever EITHER `0.0.0.0/1` or `128.0.0.0/1` is routed via `ziti0`,
+  independent of any `tunnel_mode` UCI flag -- because this device's full-tunnel has come from an enrolled wildcard
   identity, not the LuCI toggle.
-- Every `watchdog_interval` (default 10s): confirm `0.0.0.0/1` routes via `ziti0`, then curl any one configured probe
-  target over HTTPS THROUGH the tunnel (healthy if ANY responds), plus an optional egress-IP assertion. After
-  `watchdog_fails` (default 3) consecutive failures it runs `fall_open` (stop ZET, flush `/1`, restore `lan->wan`,
-  reload firewall) and STAYS open -- it does not re-arm a dead exit. `watchdog_grace` (default 20s) delays the first
-  check after a (re)start.
+- Every `watchdog_interval` (default 10s): confirm both `/1` routes on `ziti0`, curl any one configured probe target
+  over HTTPS THROUGH the tunnel (healthy if ANY responds), do a UDP/53 lookup through the tunnel, plus an optional
+  egress-IP assertion. `watchdog_grace` (default 20s) delays the first check after a (re)start.
+- Fail-closed lives here. On a healthy tick in `tunnel_mode=full`, with a lan->ziti forwarding present, it removes
+  lan->wan and enables `block-dns-leak-wan` (section 4.5). Switching to full in LuCI no longer does this: it used to
+  remove lan->wan at the moment of the switch, before anything had proved the tunnel carried a packet, which is how a
+  mode switch black-holes a router whose administrator is on the wifi that just died.
+- After `watchdog_fails` (default 3) consecutive failures it runs `fall_open`: restore lan->wan, then activate a
+  bypass routing table (table 9920, a copy of `main` without the `ziti0` routes, ending in `unreachable default`)
+  with one `ip rule`. ZET keeps running, so the overlay SSH service survives the failure, and the watchdog lifts
+  the rule once the tunnel carries data again. It takes this path only while ZET is running; with no tunnel
+  process there is nothing to divert around, so it goes straight to the teardown. The teardown is also the
+  fallback if the bypass table has no real default: stop ZET and flush the `/1` routes, then retry on a backoff
+  (`watchdog_retry_delays`, default 5/10/20/30 minutes) once a controller answers over the current uplink.
+- A bypass outlives the tunnel process on purpose. It is NOT lifted just because ZET went away -- a restart, a
+  reload or a crash respawn all keep it up, still following the uplink, until a health check passes. Failing
+  that, it is lifted only after a lasting reason has held for 180s unbroken (procd holds no instance, a LuCI
+  Stop, or split mode with ZET running and no intercept), or at once when `boot_verify=0`.
+- If the watchdog itself is stopped, killed, or the package is removed, `ziti-boot-guard open-direct` (its exit trap,
+  `ziti-guard stop`, the package prerm) puts lan->wan back, so the direct path never outlives the thing that closed
+  it. `open-direct` also lifts a fall-open bypass once no `/1` route points at `ziti0`, because with the watchdog
+  gone nothing would refresh that table across an uplink change. `ziti-guard stop` runs it from `service_stopped`,
+  after procd has killed the watchdog, so a last tick cannot re-close lan->wan behind it, and the exit trap
+  completes inside procd's 5s term timeout because every wait in the loop is interruptible. The prerm order is
+  watchdog, then tunnel, then `open-direct`.
 - This exists because of a real incident: the exit terminator died mid-session (ZDEW drops its terminator on reboot),
   ZET kept the `/1` routes with no live exit, and clients black-holed until a manual stop. The boot-only guard could
   not catch a mid-session death.
@@ -413,14 +448,15 @@ upstream at ZET.
 
 `ziti-boot-guard dns-sync` (run automatically on ZET start) programs dnsmasq via UCI: it adds `notinterface ziti0`
 (dnsmasq otherwise binds ziti0's IP and squats the resolver address), rebuilds `server=/<domain>/<resolver-ip>`
-entries (removing any server rule pointing into `100.64.0.0/10` first, so a resolver-IP change cleans up), commits,
-and reloads dnsmasq. Idempotent.
+entries (retiring only the ones it recorded in `ziti.main.managed_dns_servers` on the previous run, so a resolver-IP
+change cleans up without touching an upstream such as Tailscale's `100.100.100.100`), commits, and reloads dnsmasq.
+Idempotent.
 
 Two details that are easy to get wrong:
 - ZET's embedded resolver is at the `.2` of the DNS range -- `100.64.0.2` for the default `100.64.0.0/10` -- NOT `.1`.
-  `.1` is the tun's own local IP (delivered locally to nothing). ZET adds `nameserver 100.64.0.2` to
-  `/etc/resolv.conf` on start, and `.2` routes into `ziti0` (there is a `100.64.0.0/10 dev ziti0` route). dnsmasq must
-  forward to `.2` (`dns_resolver_ip` default).
+  `.1` is the tun's own local IP (delivered locally to nothing). `.2` routes into `ziti0` (there is a
+  `100.64.0.0/10 dev ziti0` route). dnsmasq must forward to `.2` (`dns_resolver_ip` default). Our ZET build writes its
+  own resolver line to `/var/run/ziti-edge-tunnel/resolv.conf`, never the shared `/etc/resolv.conf`.
 - ZET is started with `--dns-upstream <ip>` set to your home resolver (a home LAN IP, e.g. a pi-hole). Because that IP
   is itself inside the wildcard intercept, ZET's forwarded lookup rides the tunnel and resolves at home.
 
