@@ -120,7 +120,7 @@ The workflow also produces a sibling per-arch dir for GL.iNet QSDK firmware, so 
 install without any local repack:
 
 ```
-https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4/
+https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4
 ```
 
 (If you run your own feed instead of the project one, substitute your own base URL; see

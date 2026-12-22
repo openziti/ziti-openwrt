@@ -285,6 +285,25 @@ cfg_dns_domains() {
 # Validated: this value is written straight into a dnsmasq `server=` line, and
 # dnsmasq refuses its whole config on a malformed one, which on OpenWRT takes
 # DHCP down with DNS.
+# Private DNS: forward dnsmasq to our own resolver instead of the ones the
+# uplink's DHCP handed out, so an untrusted local network never sees the
+# queries. Off unless BOTH the switch is on and a valid server is configured --
+# a typo in the address leaves DNS exactly as it was rather than breaking it.
+cfg_dns_privacy_server() {
+	local n; n=$(uci_get dns_privacy_server)
+	[ -n "$n" ] || return 0
+	if ! is_ipv4 "$n"; then
+		log "config: dns_privacy_server='$n' is not an IPv4 address; private DNS stays off"
+		return 0
+	fi
+	echo "$n"
+}
+cfg_dns_privacy() {
+	local v; v=$(uci_get dns_privacy)
+	is_true "${v:-0}" || { echo 0; return 0; }
+	[ -n "$(cfg_dns_privacy_server)" ] && echo 1 || echo 0
+}
+
 cfg_dns_resolver() {
 	local n; n=$(uci_get dns_resolver_ip)
 	if [ -n "$n" ] && ! is_ipv4 "$n"; then
@@ -331,16 +350,26 @@ list_controllers() {
 # OpenWrt paths) plus any plain server= entries in dnsmasq's own config.
 # Loopback and ZET's resolver are dropped; per-domain `/dom/ip` and `ip#port`
 # entries fall out at the address filter.
+#
+# The DHCP-learned servers are read even while private DNS has taken dnsmasq
+# off them, and the private DNS server is dropped. That is deliberate, and it
+# is what keeps private DNS from deadlocking the boot: this list exists to
+# resolve CONTROLLER hostnames, which has to happen before there is a tunnel,
+# and the private server is reachable only THROUGH the tunnel. Asking it first
+# would mean no controller, so no tunnel, so no resolver, forever. The cost is
+# that the local network sees the controller hostname looked up at boot, which
+# is unavoidable anyway -- ZET itself has to resolve it the same way.
 upstream_dns() {
-	local f rip
+	local f rip priv
 	rip=$(cfg_dns_resolver)
+	priv=$(cfg_dns_privacy_server)
 	{
 		for f in /tmp/resolv.conf.d/resolv.conf.auto /tmp/resolv.conf.auto; do
 			[ -r "$f" ] && awk '$1 == "nameserver" {print $2}' "$f"
 		done
 		uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | tr ' ' '\n'
 	} | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | grep -v '^127\.' | grep -vxF "$rip" \
-		| awk '!seen[$0]++' | head -n 3
+		| grep -vxF "${priv:-:}" | awk '!seen[$0]++' | head -n 3
 }
 
 # Resolve a hostname to IPv4 addresses, one per line, by asking the upstream
@@ -1191,6 +1220,11 @@ fall_open() {
 	snapshot_log "$reason"
 	log "FALL-OPEN ($reason): restoring direct internet"
 	ensure_lan_wan
+	# The private DNS server is reachable only through the tunnel, so leaving
+	# dnsmasq pointed at it while falling open would restore the internet and
+	# lose DNS -- the one failure the whole guard exists to prevent. Reverted
+	# first, before anything slower.
+	dns_privacy_revert "fall-open: $reason"
 	# Preferred path: divert around the tunnel without stopping it, so the
 	# overlay SSH service stays up and the box stays reachable. Only while the
 	# tunnel process is running: with none there is nothing to divert around,
@@ -1441,6 +1475,12 @@ cmd_watchdog() {
 		interval=$(cfg_wd_interval); fails=$(cfg_wd_fails)
 		# A running tunnel means somebody started it; a LuCI stop marker is stale.
 		if [ -e "$USER_STOP_FILE" ] && zet_running; then rm -f "$USER_STOP_FILE"; fi
+		# Private DNS is arm/revert on its own probe, outside the health branch
+		# below, because it has to be reverted in exactly the states that branch
+		# does not run in: split mode, ZET absent, no intercept, verify off. In
+		# every one of those the privacy server is unreachable, and leaving
+		# dnsmasq on it would take DNS down with no watchdog looking.
+		dns_privacy_tick
 		# Guard whenever a wildcard intercept is actually live -- route-based, not
 		# UCI-flag-based -- so a full-tunnel set up by an enrolled identity (no
 		# tunnel_mode flag) is protected exactly the same as the LuCI toggle.
@@ -1604,6 +1644,103 @@ cmd_watchdog() {
 	done
 }
 
+# ---- private DNS ----
+# Take dnsmasq off the resolvers the uplink's DHCP handed it and point it at
+# our own, so an untrusted local network cannot read the names our clients look
+# up. Unlike dns_sync, which only ever ADDS per-domain forwards and therefore
+# cannot break anything, this REPLACES general DNS and so can. Every safeguard
+# below exists because of that asymmetry:
+#
+#   - it is applied only while the privacy server actually answers,
+#   - it is reverted the moment it stops answering, by the watchdog,
+#   - it is reverted on fall-open and when the tunnel is stopped,
+#   - what it wrote is remembered in ziti.main.managed_privacy_dns, so a revert
+#     removes exactly its own entries and leaves any the user added alone.
+#
+# The revert-on-failure is also the captive portal story. A portal works by
+# hijacking DNS, so a pinned upstream it cannot see means no portal page and no
+# way online at all. Here the probe just fails, dnsmasq goes back on the local
+# resolvers, the portal appears, and the next good tick re-arms.
+PRIVACY_DNS_LAST=0
+
+# Is dnsmasq currently on our private server?
+dns_privacy_applied() {
+	[ -n "$(uci -q get ziti.main.managed_privacy_dns 2>/dev/null)" ]
+}
+
+# Does the private server answer? Asked directly, never through dnsmasq, which
+# would answer from its own cache and prove nothing about the server.
+dns_privacy_server_ok() {
+	local s to name run=""
+	s=$(cfg_dns_privacy_server); [ -n "$s" ] || return 1
+	to=$(cfg_wd_timeout); name=$(cfg_wd_dns_name)
+	command -v timeout >/dev/null 2>&1 && run="timeout $to"
+	$run nslookup "$name" "$s" >/dev/null 2>&1
+}
+
+dns_privacy_apply() {
+	local s
+	s=$(cfg_dns_privacy_server); [ -n "$s" ] || return 1
+	dns_privacy_applied && return 0
+
+	# noresolv makes dnsmasq ignore resolvfile entirely. Its previous value is
+	# recorded so a revert restores what the user had rather than assuming 0.
+	uci -q get dhcp.@dnsmasq[0].noresolv >/dev/null 2>&1 \
+		&& uci set "ziti.main.managed_privacy_noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv)" \
+		|| uci set "ziti.main.managed_privacy_noresolv=-"
+	uci set "dhcp.@dnsmasq[0].noresolv=1" 2>/dev/null
+	uci add_list "dhcp.@dnsmasq[0].server=$s" 2>/dev/null
+	uci add_list "ziti.main.managed_privacy_dns=$s" 2>/dev/null
+	uci commit ziti
+	uci commit dhcp
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	log "private-dns: dnsmasq now forwards to $s only; the local network no longer sees client lookups"
+	return 0
+}
+
+# $1 is why, for the log. Always succeeds: a revert that cannot complete would
+# leave DNS pointed at a server that is not answering, so it never short-circuits.
+dns_privacy_revert() {
+	local s prev
+	dns_privacy_applied || return 0
+	for s in $(uci -q get ziti.main.managed_privacy_dns 2>/dev/null); do
+		uci del_list "dhcp.@dnsmasq[0].server=$s" 2>/dev/null
+	done
+	uci -q delete ziti.main.managed_privacy_dns 2>/dev/null
+	prev=$(uci -q get ziti.main.managed_privacy_noresolv 2>/dev/null)
+	if [ -z "$prev" ] || [ "$prev" = "-" ]; then
+		uci -q delete dhcp.@dnsmasq[0].noresolv 2>/dev/null
+	else
+		uci set "dhcp.@dnsmasq[0].noresolv=$prev" 2>/dev/null
+	fi
+	uci -q delete ziti.main.managed_privacy_noresolv 2>/dev/null
+	uci commit ziti
+	uci commit dhcp
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	log "private-dns: back on the uplink's resolvers (${1:-no reason given})"
+	return 0
+}
+
+# Called from the watchdog on every tick, and cheap enough to be: the probe
+# itself is rate-limited, and while nothing needs to change this is two uci
+# reads. Switched off in config, it reverts once and then does nothing.
+dns_privacy_tick() {
+	local now
+	if [ "$(cfg_dns_privacy)" != 1 ]; then
+		dns_privacy_revert "switched off in config"
+		return 0
+	fi
+	now=$(date +%s)
+	[ $((now - PRIVACY_DNS_LAST)) -ge "$(cfg_wd_interval)" ] || return 0
+	PRIVACY_DNS_LAST=$now
+	if dns_privacy_server_ok; then
+		dns_privacy_apply
+	else
+		dns_privacy_revert "privacy server stopped answering"
+	fi
+	return 0
+}
+
 # ---- DNS integration ----
 # Program dnsmasq to hand the configured Ziti/home domains to ZET's resolver,
 # while leaving dnsmasq's own default upstream (general DNS) completely untouched.
@@ -1676,6 +1813,7 @@ case "${1:-}" in
 	preflight)     cmd_preflight ;;
 	watchdog)      cmd_watchdog ;;
 	dns-sync)      dns_sync ;;
+	dns-direct)    dns_privacy_revert "${2:-asked to}" ;;
 	bypass-active) bypass_active ;;
-	*) echo "usage: ziti-boot-guard {refresh-hosts|preflight|watchdog|dns-sync|open-direct|bypass-active}" >&2; exit 2 ;;
+	*) echo "usage: ziti-boot-guard {refresh-hosts|preflight|watchdog|dns-sync|dns-direct|open-direct|bypass-active}" >&2; exit 2 ;;
 esac

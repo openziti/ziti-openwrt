@@ -96,6 +96,27 @@ return view.extend({
 			  'set a custom DNS IP range.'));
 		o.datatype = 'ip4addr'; o.placeholder = '100.64.0.2';
 
+		var dp = m.section(form.NamedSection, 'main', 'ziti', _('Private DNS (travel)'),
+			_('Normally dnsmasq forwards to whichever resolvers the uplink\'s DHCP hands it. On your own ' +
+			  'network that is yours; on a hotel or airport network it is theirs, so every name your clients ' +
+			  'look up is visible to a network you do not trust, even though the traffic itself is tunneled. ' +
+			  'Turn this on to forward to your own resolver over the tunnel instead. The watchdog probes that ' +
+			  'resolver and puts dnsmasq back on the local ones whenever it stops answering, so this cannot ' +
+			  'strand you -- and that fallback is also what lets a captive portal sign-in page appear.'));
+		dp.anonymous = true;
+
+		o = dp.option(form.Flag, 'dns_privacy', _('Use my own resolver'),
+			_('Off by default. Needs a server below before it does anything.'));
+		o.rmempty = false;
+
+		o = dp.option(form.Value, 'dns_privacy_server', _('Private DNS server'),
+			_('An address the TUNNEL carries, so the query leaves from your exit. Do not put your home ' +
+			  'resolver\'s LAN address here -- the network you join may use the same subnet, and you would be ' +
+			  'querying a stranger\'s machine. Give the resolver a dedicated address on your overlay instead; ' +
+			  'a /32 in 198.18.0.0/15 cannot collide with any network you join.'));
+		o.datatype = 'ip4addr'; o.placeholder = '198.18.53.53';
+		o.depends('dns_privacy', '1');
+
 		var results = E('div', { 'style': 'margin:.5em 0' },
 			[ E('em', {}, _('Click "Check for updates" to query the signed feed.')) ]);
 
