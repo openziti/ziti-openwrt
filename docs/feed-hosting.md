@@ -148,6 +148,19 @@ Notes:
 - GitHub Pages serves `.ipk` and `.gz` correctly with sensible MIME types.
 - 1 GB / 100 GB-month soft limits are far above what this feed needs.
 
+### How openziti.io serves the feed
+
+`https://openziti.io/ziti-openwrt/` is not a GitHub Pages URL, and nothing in this repo says so. A viewer-request
+CloudFront Function on the openziti.io distribution rewrites `/ziti-openwrt/*` to
+`raw.githubusercontent.com/openziti/ziti-openwrt/gh-pages/*`. Without that rule the path redirects to the docs site
+and every feed URL in our install instructions returns 404. The function and its tests live in `openziti/ziti` under
+`dist/cloudfront/openziti.io/`, alongside the same kind of rule for `/helm-charts` and `/crl`.
+
+Any change to that rule must keep `/ziti-openwrt/<arch>/Packages.gz` returning 200 with no redirect. A redirect is not
+merely untidy here: opkg fetches with `uclient-fetch`, which SEGFAULTS on an https-to-http downgrade, and `opkg
+update` then carries on and succeeds for every other feed, so the user sees nothing but "unknown package" later. That
+exact failure is why the documented host moved off `openziti.github.io` in the first place.
+
 ### S3 + CloudFront
 
 1. `aws s3 sync build/feed/ s3://your-bucket/openziti-feed/ --acl public-read`
