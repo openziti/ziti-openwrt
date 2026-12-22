@@ -1,6 +1,33 @@
 # ziti-openwrt
 
-[OpenZiti](https://netfoundry.io/docs/openziti) packaged for OpenWRT. Three components:
+### Your TV cannot run a zero-trust client. Your router can.
+
+Neither can the printer, the NAS, the camera, the thermostat, the games console, the guest who just asked for
+the wifi password, or the work laptop you are not allowed to install anything on. That is most of a real
+network, and it is why so many networks still have the old shape in the middle of them: a VPN box with a port
+open to the internet, one credential everybody shares, and a tunnel into everything for anyone who gets in.
+
+**Put the identity on the router instead.** ziti-openwrt brings zero trust network access (ZTNA) to OpenWRT
+through [OpenZiti](https://netfoundry.io/docs/openziti). Enroll the router once and every device behind it can
+reach the services that identity is allowed, with nothing installed on any of them.
+
+- **Nothing listens.** No port forward, no public endpoint, no VPN server to run and patch. The router dials
+  out like any other client, so there is no front door to find.
+- **Why give a device the network when all it needs is a service?** Policy names the services an identity may
+  reach, one at a time. A compromised camera is a compromised camera, not a foothold on everything else.
+- **Full or split tunnel, as a setting.** Split sends your Ziti services over the overlay and everything else
+  straight out. Full sends all of it, so the whole network egresses from wherever your exit identity lives
+  rather than from the network you happen to be sitting on.
+- **The tunnel going down does not take the internet with it.** Put a VPN on a router and you have made every
+  device depend on it. A watchdog here proves the tunnel is carrying traffic before it closes the direct path,
+  and restores that path the moment the tunnel stops answering. It fails open, never closed.
+
+Worth being plain about where the boundary sits: the **router** holds the identity, so the overlay authorizes
+the router, not each device behind it. Everything on the LAN shares that identity's services. Where a device
+can run its own OpenZiti client, give it one -- it will be authorized in its own right. This is for everything
+that cannot.
+
+Three packages, a signed opkg feed, and a LuCI app to enroll identities and watch it run:
 
 - `ziti-edge-tunnel` (C tunneler) + `llhttp9` runtime dep
 - `ziti-router` (Go router)
