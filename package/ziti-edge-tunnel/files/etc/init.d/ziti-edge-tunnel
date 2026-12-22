@@ -18,6 +18,9 @@ USE_PROCD=1
 PROG=/usr/bin/ziti-edge-tunnel
 IDENTITY_DIR=/etc/ziti/identities
 GUARD=/usr/libexec/ziti-boot-guard
+# ZET is built to write its resolver line here instead of /etc/resolv.conf, so a
+# stopped tunnel can never leave the box pointed at a dead nameserver.
+RESOLV_DIR=/var/run/ziti-edge-tunnel
 
 # Map UCI log_level (TRACE/DEBUG/INFO/WARN/ERROR) to ZET --verbose 0..6.
 verbosity_for() {
@@ -69,6 +72,9 @@ start_service() {
 			return 0
 		fi
 	fi
+
+	# ZET writes its resolver line into this directory; it must exist first.
+	mkdir -p "$RESOLV_DIR"
 
 	local v
 	v=$(verbosity_for "$log_level")

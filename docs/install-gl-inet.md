@@ -43,39 +43,35 @@ If you're on a vanilla OpenWRT device (arch tag `aarch64_cortex-a53`, no `_neon-
 
 ## Shortcut: install from the public feed (no local repack required)
 
-If the project maintainers have published the public feed (see `docs/feed-publishing-setup.md`), the easiest
-path on QSDK is to skip the build-from-source plus repack dance entirely and pull the already-repacked
-binaries straight off GitHub Pages. The maintainers run the repack server-side, so the
-`aarch64_cortex-a53_neon-vfpv4/` subtree on the public feed already carries the correct arch label for your
-device.
+This is the path you want. Skip the build-from-source plus repack dance entirely and pull the
+already-repacked binaries straight off the public feed at **https://openziti.io/ziti-openwrt**.
+The repack runs server-side, so the `aarch64_cortex-a53_neon-vfpv4/` subtree already carries the correct arch
+label for your device.
 
-> **Placeholder URL.** The canonical hostname is not finalized until the maintainer picks a `<github-user>`
-> and `<repo-name>` per `docs/feed-publishing-setup.md`. Substitute the real values once you have them. The
-> URL pattern is fixed:
->
-> ```
-> https://<github-user>.github.io/<repo-name>/aarch64_cortex-a53_neon-vfpv4/
-> ```
-
-On the device:
+The feed's signing key fingerprint is `c3a0da17dfbd6dba`. The block below installs nothing unless the
+downloaded key matches it. `wget` rather than `curl`, because a stock OpenWRT image has only the former:
 
 ```sh
 mkdir -p /etc/opkg/keys
-curl -fsSL https://<github-user>.github.io/<repo-name>/pub.key -o /tmp/pub.key
-KEYID=$(usign -F -p /tmp/pub.key)
-mv /tmp/pub.key /etc/opkg/keys/$KEYID
-
-echo "src/gz openziti https://<github-user>.github.io/<repo-name>/aarch64_cortex-a53_neon-vfpv4" \
-    >> /etc/opkg/customfeeds.conf
-opkg update
-opkg install ziti-edge-tunnel luci-app-ziti ziti-router
+wget -qO /tmp/pub.key https://openziti.io/ziti-openwrt/pub.key
+KEYID=$(usign -F -p /tmp/pub.key 2>/dev/null)
+if [ "$KEYID" = "c3a0da17dfbd6dba" ]; then
+  mv /tmp/pub.key /etc/opkg/keys/$KEYID
+  echo "src/gz openziti https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4" \
+      >> /etc/opkg/customfeeds.conf
+  opkg update
+  opkg install ziti-edge-tunnel luci-app-ziti ziti-router
+else
+  echo "KEY CHECK FAILED (got '$KEYID'). Nothing was installed."
+  rm -f /tmp/pub.key
+fi
 ```
 
 Then jump to **Step 4: Enroll an identity** below. Steps 1 through 3 (manual repack, scp, install from /tmp)
 are not needed when installing from the public feed.
 
-The rest of this document, beginning with "Why this doc exists" below, covers the manual build-and-repack path
-for users who are building from source themselves or running before the public feed is up.
+The rest of this document, beginning with "Why this doc exists" below, covers the manual build-and-repack path,
+which you only need if you are building from source yourself.
 
 ## Why this doc exists
 
@@ -114,8 +110,8 @@ Do this for **`ziti-edge-tunnel`** and **`llhttp9`**. (Skip `luci-app-ziti`; it'
 
 ```bash
 REPACK=/tmp/repack
-SRC=/path/to/build/aarch64_cortex-a53/ziti-edge-tunnel_1.15.1-1_aarch64_cortex-a53.ipk
-OUT=/tmp/ziti-edge-tunnel_1.15.1-1_aarch64_cortex-a53_neon-vfpv4.ipk
+SRC=/path/to/build/aarch64_cortex-a53/ziti-edge-tunnel_1.18.1-9_aarch64_cortex-a53.ipk
+OUT=/tmp/ziti-edge-tunnel_1.18.1-9_aarch64_cortex-a53_neon-vfpv4.ipk
 
 rm -rf "$REPACK" && mkdir -p "$REPACK/extracted" "$REPACK/control"
 cp "$SRC" "$REPACK/orig.ipk"
@@ -149,7 +145,7 @@ that dropbear understands:
 
 ```bash
 ROUTER=192.168.8.1
-scp -O /tmp/ziti-edge-tunnel_1.15.1-1_aarch64_cortex-a53_neon-vfpv4.ipk root@$ROUTER:/tmp/
+scp -O /tmp/ziti-edge-tunnel_1.18.1-9_aarch64_cortex-a53_neon-vfpv4.ipk root@$ROUTER:/tmp/
 scp -O /tmp/llhttp9_9.4.1-1_aarch64_cortex-a53_neon-vfpv4.ipk         root@$ROUTER:/tmp/
 scp -O /path/to/build/luci/luci-app-ziti_*_all.ipk                    root@$ROUTER:/tmp/
 ```
@@ -254,7 +250,7 @@ Notes:
 
 ## Known cosmetic issues
 
-- `ziti-edge-tunnel version` prints the version twice (e.g. `v1.15.1.v1.15.1`). Cosmetic; comes from cmake
+- `ziti-edge-tunnel version` prints the version twice (e.g. `v1.18.1.v1.18.1`). Cosmetic; comes from cmake
   concatenating two version args at build time. The binary is fine.
 - Log line "local 'ziti' group not found" appears at startup; ZET disables its IPC socket server in response.
   Without that socket, `ziti-edge-tunnel tunnel_status` and the LuCI Status tab's live-status RPC do not work.
@@ -323,17 +319,26 @@ loads and misbehaves. Reinstalling from the feed is the supported path.
 
 ### Where the LuCI UI actually lives on GL firmware
 
-GL's own nginx owns `:80` and `:443` and serves `/cgi-bin/` through `fcgiwrap` (see `location /cgi-bin/` in
-`/etc/nginx/conf.d/gl.conf`), so LuCI is reachable on the normal port even though the nginx config never mentions
-LuCI by name. uhttpd also listens directly:
+Use `http://192.168.8.1:8080/cgi-bin/luci`. GL's own nginx owns `:80` and `:443` and serves `/cgi-bin/` through
+`fcgiwrap` (see `location /cgi-bin/` in `/etc/nginx/conf.d/gl.conf`), so the LuCI pages do load on the normal port,
+but nginx has no `/ubus` location. Every RPC call from a page loaded there fails with "No related RPC reply", so the
+OpenZiti tabs render and then show nothing. uhttpd listens directly and serves both:
 
 ```
-http://192.168.8.1/cgi-bin/luci            # via GL's nginx + fcgiwrap
-http://192.168.8.1:8080/cgi-bin/luci       # uhttpd directly
+http://192.168.8.1:8080/cgi-bin/luci       # uhttpd directly -- the one that works (confirmed 2026-12-21)
 https://192.168.8.1:8443/cgi-bin/luci      # uhttpd, TLS
+http://192.168.8.1/cgi-bin/luci            # GL's nginx: pages load, RPC calls fail
 ```
+
+The nginx config never mentions LuCI by name, so grep it for `location` and `fastcgi_pass`, not for `luci`, to see
+what it routes. If your LAN is not `192.168.8.0/24`, use the router's LAN address instead.
 
 The OpenZiti tabs are under **Services -> OpenZiti**.
+
+## Rebuilding the controller and re-enrolling
+
+See `docs/controller-rebuild-and-enroll.md` for the controller rebuild, the lowercase-identity rule, and enrolling
+through the LuCI Identities page (use `:8080`).
 
 ## Uninstalling
 

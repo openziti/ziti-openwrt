@@ -1,6 +1,6 @@
 # ziti-openwrt
 
-[OpenZiti](https://openziti.io) packaged for OpenWRT. Three components:
+[OpenZiti](https://netfoundry.io/docs/openziti) packaged for OpenWRT. Three components:
 
 - `ziti-edge-tunnel` (C tunneler) + `llhttp9` runtime dep
 - `ziti-router` (Go router)
@@ -10,15 +10,18 @@
 
 | Package | Where it runs |
 |---|---|
-| `ziti-router` | Any aarch64-musl or x86_64-musl OpenWRT 23.05+ (static binary, no deps) |
-| `luci-app-ziti` | Any OpenWRT 23.05+ with luci-base (architecture-independent) |
-| `ziti-edge-tunnel` + `llhttp9` | `aarch64_cortex-a53`, `aarch64_cortex-a53_neon-vfpv4` (GL.iNet QSDK), `x86_64` |
+| `ziti-router` | `aarch64_cortex-a53`, `aarch64_cortex-a53_neon-vfpv4`, `x86_64` on OpenWRT 23.05.x (static binary, no deps) |
+| `luci-app-ziti` | Any OpenWRT 23.05.x with luci-base (architecture-independent) |
+| `ziti-edge-tunnel` + `llhttp9` | The three above, plus `arm_cortex-a7_neon-vfpv4` and `mipsel_24kc` (both experimental) |
 
 See [`docs/compatibility.md`](docs/compatibility.md) for the full matrix and how to add new targets.
 
 ## Install
 
-End users: see [`docs/installing.md`](docs/installing.md). GL.iNet QSDK users: [`docs/install-gl-inet.md`](docs/install-gl-inet.md).
+The signed public feed is at **https://openziti.io/ziti-openwrt**, and its landing page will
+give you the exact commands for your architecture. End users: see
+[`docs/installing.md`](docs/installing.md). GL.iNet QSDK users:
+[`docs/install-gl-inet.md`](docs/install-gl-inet.md).
 
 ## Build
 

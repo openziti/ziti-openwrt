@@ -54,7 +54,9 @@ That is the hook. The overlay is invisible to the client; the travel router does
   uplink -- if not, do not install the wildcard routes at all, so a dead controller or captive portal cannot black-hole
   the wifi. A continuous watchdog running as its OWN procd service (so its own teardown cannot kill it): whenever the
   wildcard /1 intercept is actually live on ziti0, it probes egress THROUGH the tunnel every few seconds and, after a
-  few consecutive failures, tears the tunnel down, restores direct internet, and stays open.
+  few consecutive failures, restores direct internet by routing around the tunnel with a bypass table, without
+  stopping it, so overlay SSH stays up. It lifts the bypass on its own once the tunnel carries data again. The same
+  watchdog is the only thing that ever closes the direct path, and only after the tunnel has proved itself.
 - Show: the log of the mid-session death and the automatic fall-open ~50s later; the LuCI "Last boot check" line; the
   watchdog config (probe targets, interval, failure count). The kill test: stop the exit, watch direct internet return
   on its own with nobody touching the box.
@@ -116,8 +118,9 @@ then "here is the LuCI app so you do not have to type any of it." Links out to t
   overlay proving itself in real time.
 - The Tunnel Mode toggle flipping full <-> split, and the signed Updates panel showing "verified (signed by the
   project)".
-- The watchdog fall-open: kill the exit and screen-record the router log tearing the tunnel down and restoring direct
-  internet on its own ~50s later -- the "it fixes itself" moment.
+- The watchdog fall-open: kill the exit and screen-record the router log activating the bypass table and restoring
+  direct internet on its own ~50s later, while an overlay SSH session to the router stays connected -- the "it fixes
+  itself" moment. Not yet filmed or run on this code (see the buildlog's full-tunnel test status).
 - The three DNS lookups side by side from one client: a home hostname -> its home LAN IP, a Ziti service name -> a
   synthetic 100.64.x, a public name -> resolved normally -- proof that home-vantage DNS and untouched general DNS
   coexist.

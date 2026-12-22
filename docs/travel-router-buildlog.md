@@ -320,6 +320,15 @@ IMPLEMENTED in luci-app-ziti (PKG_RELEASE 3; pending build + on-device test):
 - `Makefile`: now `chmod 0755` the rpcd backend on install -- FIXES the RPCError-32000 bug (it shipped 0644).
 Full mode relies on the 4.2c controller `/etc/hosts` pin for a clean fresh-start bootstrap (fail-closed removes
 `lan->wan`, so a failed bootstrap would black-hole -- the pin is what makes the restart reconnect cleanly).
+
+Changed 2026-12-21 (commits `aff6a38`, `5e0f7f8`): `set_tunnel_mode` no longer removes `lan->wan`. An external review
+found that removing it at switch time took away the only working path before anything had proved the new one: an
+identity that connects but installs no wildcard intercept left clients with neither tunnel nor WAN, on a router whose
+administrator is usually on the wifi that just died. The fail-closed step moved into the `ziti-guard` watchdog, which
+removes `lan->wan` only in `tunnel_mode=full`, only after `egress_ok` has returned data through the tunnel, and only
+when an enabled `lan->ziti` forwarding exists. Every fall-open puts it back, and so do the watchdog's exit trap,
+`ziti-guard stop` and the package prerm, through `ziti-boot-guard open-direct`. The toggle above now flips the
+identities and the `lan->ziti` forwarding; split mode still re-adds `lan->wan` explicitly.
 Bug 2 FIXED: rpcd `status`/`list_identities` now enumerate the identity DIR via `build_identities_json` (name from
 basename, `enabled` from `.json` vs `.json.disabled`), filtering out ZET's runtime `config.json` status file. This
 shows CLI-enrolled identities and reflects the toggle's enable-by-rename. The Tunnel Mode view uses this list to offer
@@ -463,9 +472,12 @@ Two things to know for next time:
   plus `rm -f /tmp/luci-indexcache.*` fixed it; `ubus call ziti status` then returned real data. Worth doing in
   `postinst`, the way `ziti-guard` already is.
 
-Side note that cost time: LuCI on this firmware IS on `:80`. GL's nginx serves `/cgi-bin/` via `fcgiwrap`
-(`location /cgi-bin/` in `/etc/nginx/conf.d/gl.conf`), but the nginx config never contains the string "luci", so
-grepping for `luci` under `/etc/nginx/` finds nothing and suggests uhttpd's `:8080`/`:8443` are the only way in.
+Side note that cost time: LuCI on this firmware is only half on `:80`. GL's nginx serves `/cgi-bin/` via `fcgiwrap`
+(`location /cgi-bin/` in `/etc/nginx/conf.d/gl.conf`), so the LuCI pages load there, but the nginx config has no
+`/ubus` location. Every RPC call from a page loaded on `:80` therefore fails with "No related RPC reply", which looks
+like a broken app. `http://192.168.8.1:8080/cgi-bin/luci` (uhttpd directly) is the entry point that works, confirmed
+live again on 2026-12-21. The nginx config never contains the string "luci", so grep it for `location` and
+`fastcgi_pass` to see what it actually routes, not for `luci`.
 
 ## Incident 4: SSH to the controller host is not tunneled (by design), and that breaks IP allowlists
 
@@ -501,6 +513,55 @@ misled -- `on_tcp_client_err() ... err=-14, terminating connection` (lwIP `ERR_R
 entirely the watchdog's own probe connections to `1.1.1.1:443`, unrelated to the SSH failure.
 
 Also surfaced while checking this: `ubus call ziti status` reports `guard_state: "preflight: split mode, no gate"`
-while `internet-exit-svc` is intercepting `0.0.0.0/1` + `128.0.0.0/1`. The guard infers mode from UCI rather than
-from the intercepts actually installed on `ziti0`, so a full-tunnel service handed down by the controller leaves the
-watchdog un-gated. Mode detection should read the live `ziti0` routes.
+while `internet-exit-svc` is intercepting `0.0.0.0/1` + `128.0.0.0/1`. As first written, this note said the watchdog
+was left un-gated. That was too broad. The string comes from the boot preflight, which reads `tunnel_mode` from UCI:
+with `tunnel_mode=split` it skips the controller-reachability check before starting ZET, and that is all it skips.
+The watchdog keys on the live `ziti0` routes, so it guards a controller-handed wildcard intercept in split mode the
+same as in full: it probes it and falls open on failure. What split mode does give up is fail-closed, since the
+watchdog only closes `lan->wan` when `tunnel_mode=full`. Preflight reading the live routes, and a status string that
+says which gate it means, are still open.
+
+## Incident 5: a fall-open that took the only way in down with it
+
+Written 2026-12-21 from the backlog, the guard's comments and the commits that followed. It was meant for the
+`firmware-upgrade-recovery-docs` branch (backlog D3), which merged as PR #19 before this was written, so it lives
+here. The date is the 2026-11-28 incident the guard's `snapshot_log` comment refers to; tying the two together is
+from the record, not from a log kept at the time.
+
+The watchdog did what it was built to do. The exit stopped carrying data, three probes failed, and `fall_open` ran:
+stop ZET, flush the two `/1` routes, restore `lan->wan`. The clients got their internet back. What went with it was
+everything else ZET carried, including the overlay SSH service, which is the only remote way into the router. The
+safeguard removed our access at exactly the moment something had gone wrong and we most needed to look.
+
+Three things made it worse than a lost session.
+
+- The evidence rotated away. A failing ZET logged 503 channel and connection errors in one second, and the kernel
+  ring buffer dropped everything that would have explained the failure before anyone read it. `snapshot_log` now
+  writes a de-flooded copy to `/tmp/ziti-fall-open.log` before any teardown.
+- DNS stalled after the tunnel was gone. ZET had written `nameserver 100.64.0.2` into the shared `/etc/resolv.conf`,
+  ahead of `127.0.0.1`, and a stopped ZET left the router asking a resolver that no longer existed. Fixed in the
+  build (`b4b1ea8`): ZET writes that line to `/var/run/ziti-edge-tunnel/resolv.conf`, so there is nothing to strip.
+- The retry added later (`3c053be`) restarted ZET into the same conflict on a timer, dropping the connection for
+  about 55 seconds every 20 minutes until `watchdog_retry` was set to `0` on the device (backlog A3).
+
+The fix was a change of shape, not a better retry (backlog A1, commit `f42827a`): never stop ZET on a fall-open.
+Divert around it instead, with bypass routing table 9920 and one `ip rule`, so the clients go direct while the tunnel,
+and the SSH service on it, stay up. Stopping ZET survives only as the fallback when the bypass table cannot be built.
+
+Unverified: the bypass path has not yet run on the device. The router has sat with no wildcard routes since F2, so
+the watchdog has had nothing to guard. Exercising it needs the full-tunnel test below.
+
+## Full-tunnel test status (2026-12-21)
+
+What is known, from the repo. Earlier code carried full-tunnel client traffic: Phase 1 and the sg3 home exit above
+were proven from a non-Ziti client, and Incident 4 shows a full tunnel egressing at the home IP. Later the backlog
+records `internet-exit-svc` connecting and carrying no data (section C), with the root cause never found; C1 was
+dropped and C2, the local isolation test, is still waiting for an evening window.
+
+The code on `claude/guard-fixes` as of 2026-12-21 has NOT been run in full-tunnel mode on the device, as far as the
+repo records. Specifically unverified: the bypass fall-open and its recovery (A2), the watchdog applying fail-closed
+only after egress is proven, the UDP/53 probe, and `open-direct` restoring `lan->wan` on `ziti-guard stop` and on
+package removal. The review findings behind those changes were checked by reading the code and, for the numeric-knob
+crash, by reproducing it in dash, not on the router. What was proven on the device that day is narrower: that a
+LuCI enrollment only takes effect after a tunnel restart (`f6e097e`), and overlay SSH to the router as `pptr1` on
+the rebuilt controller. If a full-tunnel run happened and its result was not written down, it belongs here.

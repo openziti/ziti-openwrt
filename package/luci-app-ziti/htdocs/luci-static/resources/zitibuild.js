@@ -6,5 +6,5 @@
 // dev deploy stamper rewrites the BUILD line here (one place, not per view) so a
 // browser refresh visibly proves the new JS loaded.
 return baseclass.extend({
-	BUILD: 'ui 20260812-181450'
+	BUILD: 'ui 20260813-031638'
 });

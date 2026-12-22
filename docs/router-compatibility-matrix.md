@@ -44,7 +44,7 @@ decision record (why ZET's TUN+lwIP datapath is used for the client gateway rath
 
 ## The matrix
 
-The public feed lives at **https://openziti.github.io/ziti-openwrt** with a per-architecture subdirectory. Find your
+The public feed lives at **https://openziti.io/ziti-openwrt** with a per-architecture subdirectory. Find your
 device's tag by SSHing in and running `opkg print-architecture | awk '{print $2}'` -- use the most specific tag it
 reports (usually the last line).
 
@@ -114,11 +114,11 @@ subdirectory that matches your arch, then install. Example for a GL.iNet QSDK de
 
 ```sh
 mkdir -p /etc/opkg/keys
-curl -fsSL https://openziti.github.io/ziti-openwrt/pub.key -o /tmp/pub.key
+curl -fsSL https://openziti.io/ziti-openwrt/pub.key -o /tmp/pub.key
 KEYID=$(usign -F -p /tmp/pub.key)
 mv /tmp/pub.key /etc/opkg/keys/$KEYID
 
-echo "src/gz openziti https://openziti.github.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4" \
+echo "src/gz openziti https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4" \
     >> /etc/opkg/customfeeds.conf
 opkg update
 opkg install ziti-edge-tunnel luci-app-ziti ziti-router
@@ -128,11 +128,11 @@ For other arches, swap only the subdirectory in the `src/gz` line:
 
 | Your device reports | Use this feed URL |
 |---|---|
-| `aarch64_cortex-a53` | `https://openziti.github.io/ziti-openwrt/aarch64_cortex-a53` |
-| `aarch64_cortex-a53_neon-vfpv4` | `https://openziti.github.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4` |
-| `x86_64` | `https://openziti.github.io/ziti-openwrt/x86_64` |
-| `arm_cortex-a7_neon-vfpv4` | `https://openziti.github.io/ziti-openwrt/arm_cortex-a7_neon-vfpv4` (experimental) |
-| `mipsel_24kc` | `https://openziti.github.io/ziti-openwrt/mipsel_24kc` (experimental) |
+| `aarch64_cortex-a53` | `https://openziti.io/ziti-openwrt/aarch64_cortex-a53` |
+| `aarch64_cortex-a53_neon-vfpv4` | `https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4` |
+| `x86_64` | `https://openziti.io/ziti-openwrt/x86_64` |
+| `arm_cortex-a7_neon-vfpv4` | `https://openziti.io/ziti-openwrt/arm_cortex-a7_neon-vfpv4` (experimental) |
+| `mipsel_24kc` | `https://openziti.io/ziti-openwrt/mipsel_24kc` (experimental) |
 
 On the experimental 32-bit arches, drop `ziti-router` from the `opkg install` line -- it is not built for them. Install
 `ziti-edge-tunnel luci-app-ziti` only.
@@ -201,7 +201,7 @@ After install, restart rpcd so the LuCI backend registers: `/etc/init.d/rpcd res
 Repo-internal (authoritative for this project): `docs/compatibility.md`, `docs/gl-inet-sdk-research.md`,
 `docs/install-gl-inet.md`, `docs/installing.md`, `docs/feed-hosting.md`, `docs/feed-publishing-setup.md`,
 `docs/travel-router-buildlog.md`, `tools/build-sdk.sh`, `.github/workflows/publish-feed.yml`, the package Makefiles,
-and the live feed manifest at https://openziti.github.io/ziti-openwrt/feed-info.json.
+and the live feed manifest at https://openziti.io/ziti-openwrt/feed-info.json.
 
 External device/arch references:
 

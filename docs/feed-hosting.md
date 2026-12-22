@@ -92,7 +92,7 @@ docker run --rm \
     -e IPK_ROOT=/ipks \
     -e OUT_DIR=/out \
     -e SIGN_KEY=/keys/sec.key \
-    -e BASE_URL=https://your-org.github.io/openwrt-openziti \
+    -e BASE_URL=https://openziti.io/ziti-openwrt \
     openwrt-openziti-feed
 ```
 
@@ -120,10 +120,11 @@ The workflow also produces a sibling per-arch dir for GL.iNet QSDK firmware, so 
 install without any local repack:
 
 ```
-https://<github-user>.github.io/<repo-name>/aarch64_cortex-a53_neon-vfpv4/
+https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4/
 ```
 
-(Substitute your repo's real values; the placeholders are documented in `docs/feed-publishing-setup.md`.)
+(If you run your own feed instead of the project one, substitute your own base URL; see
+`docs/feed-publishing-setup.md`.)
 
 The local-Docker flow below remains useful for testing changes to `tools/publish-feed.sh` before they ship and
 for staging short-lived test feeds on a different host.
@@ -164,11 +165,11 @@ directory as-is over HTTPS works. No server-side logic is required.
 
 1. Admin Panel -> **Applications** -> **Plug-ins**.
 2. Click **Manage Sources** (or the equivalent on your firmware version).
-3. Add a new source pointing at the per-target URL, for example for a GL-BE3600
-   (aarch64_cortex-a53):
+3. Add a new source pointing at the per-target URL. A GL-BE3600 on GL.iNet firmware reports
+   `aarch64_cortex-a53_neon-vfpv4`, not the plain label:
 
    ```
-   https://your-org.github.io/openwrt-openziti/aarch64_cortex-a53
+   https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4
    ```
 
 4. Save. The Plug-ins list will refresh and show `ziti-edge-tunnel`, `ziti-router`,
@@ -201,7 +202,7 @@ matches your device's architecture. Mismatched arches will not install.
 Append to `/etc/opkg/customfeeds.conf`:
 
 ```
-src/gz openziti https://your-org.github.io/openwrt-openziti/aarch64_cortex-a53
+src/gz openziti https://openziti.io/ziti-openwrt/<arch>
 ```
 
 Then:
@@ -228,6 +229,23 @@ mv /tmp/pub.key /etc/opkg/keys/$KEYID
 fingerprint that `usign -F` prints. Devices that ship `usign` (most modern OpenWRT)
 can do this in place. Headless GL.iNet firmwares may not -- in that case, generate the
 fingerprint on the host (`usign -F -p pub.key`) and copy under that name directly.
+
+### The fingerprint of the published feed's key
+
+The key this project's public feed is signed with is checked in at
+[`docs/pub.key`](pub.key), and its fingerprint is:
+
+```
+c3a0da17dfbd6dba
+```
+
+Compare that against whatever `usign -F -p` prints for the `pub.key` you downloaded before
+you install it. The feed's landing page carries the same value, substituted in at publish
+time from the key the feed was actually signed with, so the two cannot drift apart.
+
+If you run your own feed from this repo, replace `docs/pub.key` with your own public key.
+`publish-feed-ci.sh` derives the fingerprint from that file, so the page follows
+automatically; this document does not, and you have to edit the value above by hand.
 
 If you skipped signing, run opkg with `--force-signature` (per-invocation) or set
 `option check_signature 0` in `/etc/opkg.conf`. Either weakens the install path; sign

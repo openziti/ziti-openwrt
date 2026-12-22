@@ -12,7 +12,8 @@
 		},
 		"write": {
 			"ubus": {
-				"ziti": [ "enroll", "remove_identity", "service_action", "set_tunnel_mode", "upgrade_zet", "set_autostart" ]
+				"ziti": [ "enroll", "remove_identity", "set_identity_enabled", "service_action",
+				          "set_tunnel_mode", "upgrade_zet", "set_autostart" ]
 			},
 			"uci": [ "ziti", "firewall" ],
 			"file": {

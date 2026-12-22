@@ -5,10 +5,10 @@ End-to-end how-to for getting `ziti-edge-tunnel` (and optionally
 
 > **GL.iNet QSDK users:** if your device reports `aarch64_cortex-a53_neon-vfpv4`
 > from `opkg print-architecture` (GL-BE3600, GL-MT6000, and similar QSDK-based
-> firmware), follow `docs/install-gl-inet.md` instead. Our `.ipk`s are tagged
-> `aarch64_cortex-a53` and need a one-step repack with the matching arch label
-> before they install on QSDK. Do **not** try to fix it by adding an arch line
-> to `/etc/opkg.conf` -- that breaks package management on QSDK.
+> firmware), use the `aarch64_cortex-a53_neon-vfpv4` feed below. The public feed
+> is repacked server-side with that label, so **no local repack is needed**. See
+> `docs/install-gl-inet.md` for the QSDK-specific notes. Do **not** add an arch
+> line to `/etc/opkg.conf` -- that breaks package management on QSDK.
 
 There are three ways in, depending on what you have:
 
@@ -29,7 +29,7 @@ matches your device.
 On the host (substitute your router's IP):
 
 ```sh
-scp ziti-edge-tunnel_1.15.1-1_aarch64_cortex-a53.ipk \
+scp ziti-edge-tunnel_1.18.1-9_aarch64_cortex-a53.ipk \
     llhttp9_9.4.1-1_aarch64_cortex-a53.ipk \
     root@192.168.8.1:/tmp/
 ```
@@ -56,43 +56,80 @@ see [Enrolling an identity](#enrolling-an-identity).)
 
 ## B. Install from an opkg feed
 
-This is what the GL.iNet "Plug-ins" page calls a custom source. Once the
-feed publisher (you or someone else) has set this up via
-`docs/feed-hosting.md`, an end user does:
+This is the normal path. The project publishes a signed feed at
+**https://openziti.io/ziti-openwrt**, and its landing page
+will hand you these same commands with your architecture already filled in.
+
+### Step 1: find your architecture
+
+```sh
+opkg print-architecture
+```
+
+Take the most specific label your device reports -- usually the last line --
+and match it against this table. Use the exact label; do not substitute the
+nearest-looking one.
+
+| Arch label | Devices | Ships |
+|---|---|---|
+| `aarch64_cortex-a53_neon-vfpv4` | GL.iNet QSDK firmware: GL-BE3600, GL-MT6000, GL-AXT1800 | All packages |
+| `aarch64_cortex-a53` | GL-MV1000, NanoPi R2S, FriendlyELEC NEO3, ESPRESSObin, MACCHIATObin | All packages |
+| `x86_64` | 64-bit x86 routers and virtual machines | All packages |
+| `arm_cortex-a7_neon-vfpv4` | GL.iNet IPQ4018/4019: GL-B1300, GL-AP1300, GL-S1300 | ZET + LuCI only (experimental) |
+| `mipsel_24kc` | GL.iNet MT7621: GL-MT1300, GL-AR750S, GL-X750, GL-AR300M v2 | ZET + LuCI only (experimental) |
+
+No match? `docs/compatibility.md` says which labels are safe to substitute and
+which need their own build.
+
+### Step 2: install the feed's signing key
+
+The feed is signed with usign, and this key's fingerprint is
+`c3a0da17dfbd6dba` (also checked in at `docs/pub.key`). The snippet compares it
+and installs nothing on a mismatch. If it prints KEY CHECK FAILED, stop: do not
+run step 3, and open an issue.
+
+```sh
+mkdir -p /etc/opkg/keys
+wget -qO /tmp/pub.key https://openziti.io/ziti-openwrt/pub.key
+KEYID=$(usign -F -p /tmp/pub.key 2>/dev/null)
+if [ "$KEYID" = "c3a0da17dfbd6dba" ]; then
+  mv /tmp/pub.key /etc/opkg/keys/$KEYID
+  echo "Signing key installed."
+else
+  echo "KEY CHECK FAILED (got '$KEYID'). Stop here; do not add the feed."
+  rm -f /tmp/pub.key
+fi
+```
+
+### Step 3: add the feed and install
+
+Substitute your architecture from step 1:
+
+```sh
+echo "src/gz openziti https://openziti.io/ziti-openwrt/<arch>" \
+    >> /etc/opkg/customfeeds.conf
+opkg update
+opkg install ziti-edge-tunnel luci-app-ziti ziti-router
+```
+
+Leave `ziti-router` off unless this device is going to be an OpenZiti edge
+router itself. On the two experimental arches you **must** leave it off; it is
+not built for them.
 
 ### From the GL.iNet web UI
 
+Same feed, through the GUI instead:
+
 1. Admin Panel -> **Applications** -> **Plug-ins**.
 2. Click **Manage Sources**.
-3. Add the per-architecture URL, for example for the GL-BE3600
-   (aarch64_cortex-a53):
+3. Add the per-architecture URL, for a GL-BE3600:
 
    ```
-   https://your-org.github.io/openwrt-openziti/aarch64_cortex-a53
+   https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4
    ```
 
 4. Save and refresh. `ziti-edge-tunnel` and `luci-app-ziti` show up with
    Install buttons.
-
-### From the CLI
-
-```sh
-echo "src/gz openziti https://your-org.github.io/openwrt-openziti/aarch64_cortex-a53" \
-    >> /etc/opkg/customfeeds.conf
-opkg update
-opkg install ziti-edge-tunnel luci-app-ziti
-```
-
-### If the feed is signed (recommended)
-
-The publisher will provide a `pub.key`. Install it once:
-
-```sh
-mkdir -p /etc/opkg/keys
-# scp pub.key to /tmp/ first
-KEYID=$(usign -F -p /tmp/pub.key)
-mv /tmp/pub.key /etc/opkg/keys/$KEYID
-```
 
 Skipping signature verification is possible (`opkg --force-signature` per
 invocation, or `option check_signature 0` in `/etc/opkg.conf`) but not

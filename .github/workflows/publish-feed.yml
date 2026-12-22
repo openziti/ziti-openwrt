@@ -164,7 +164,11 @@ jobs:
       - name: Stage, sign, and produce feed
         env:
           USIGN_SECRET_KEY: ${{ secrets.USIGN_SECRET_KEY }}
-          BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+          # Must be the custom domain Pages serves, not the
+          # <owner>.github.io path: that path 301-redirects to plain http
+          # on openziti.io, and OpenWRT's wget (uclient-fetch) segfaults on
+          # an https -> http downgrade, so opkg update never completes.
+          BASE_URL: https://openziti.io/ziti-openwrt
           ARTIFACT_ROOT: ${{ github.workspace }}/build/artifacts
         run: bash tools/publish-feed-ci.sh
 
