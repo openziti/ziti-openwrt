@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenZiti for OpenWRT &mdash; opkg feed</title>
+<meta name="description" content="Signed opkg feed for OpenZiti on OpenWRT 23.05.x routers: ziti-edge-tunnel, ziti-router and the LuCI web UI.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='1' x2='1' y2='0'><stop offset='0' stop-color='%230068f9'/><stop offset='1' stop-color='%23fc0147'/></linearGradient></defs><rect width='32' height='32' rx='7' fill='%23070b16'/><path d='M6 22 L26 10' stroke='url(%23g)' stroke-width='5' stroke-linecap='round'/></svg>">
+<style>
+/* Self-hosted so the page makes no external request. Latin subsets, OFL-1.1, see fonts/. */
+@font-face {
+  font-family: "Russo One";
+  src: url("https://openziti.io/ziti-openwrt/fonts/russo-one.woff2") format("woff2");
+  font-weight: 400; font-style: normal; font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Open Sans";
+  src: url("https://openziti.io/ziti-openwrt/fonts/open-sans.woff2") format("woff2");
+  font-weight: 300 800; font-style: normal; font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("https://openziti.io/ziti-openwrt/fonts/jetbrains-mono.woff2") format("woff2");
+  font-weight: 400 700; font-style: normal; font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+:root {
+  --bg: #0e1525;
+  --panel: #182136;
+  --line: #3a4868;
+  --ink: #f5f8fd;
+  --ink-dim: #d0d9ea;
+  --blue: #0068f9;
+  --blue-lite: #a6caff;
+  --red: #fc0147;
+  --blue-deep: #0052cc;
+  --red-deep: #c4003a;
+  --code-bg: #090e1a;
+  --red-lite: #ffa3b5;
+  --angle: 117deg;
+  --display: "Russo One", Impact, Haettenschweiler, sans-serif;
+  --body: "Open Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--body); font-size: 1.1rem; line-height: 1.7; }
+.pad { max-width: 1060px; margin: 0 auto; padding: 0 1.6rem; }
+
+/* Commands must show the characters a reader types: no ligatures. */
+pre, code, .term, .codebar, .strip b, .seg span, .tile h3, .links .nm { font-variant-ligatures: none; }
+
+/* Banner */
+.banner { position: relative; overflow: hidden; border-bottom: 1px solid var(--line); }
+.banner::before {
+  content: ""; position: absolute; inset: -40% -10% auto -10%; height: 210%;
+  background: linear-gradient(var(--angle), #0a55d0, #6b2f9e 52%, #b8104a);
+  transform: rotate(-6deg); transform-origin: top left;
+  clip-path: polygon(0 0, 100% 0, 100% 62%, 0 86%);
+}
+.banner::after {
+  content: ""; position: absolute; inset: 0;
+  background-image: linear-gradient(rgba(255,255,255,0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.06) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: linear-gradient(to bottom, rgba(0,0,0,0.75), transparent 70%);
+  pointer-events: none;
+}
+.banner .pad { position: relative; display: grid; grid-template-columns: 1.25fr 1fr; gap: 2.4rem; align-items: center; padding-top: 3.8rem; padding-bottom: 3.8rem; }
+.tag { display: inline-block; font-family: var(--body); font-weight: 700; font-size: 0.9rem; letter-spacing: 0.06em; text-transform: uppercase; color: #ffffff; background: rgba(7,11,22,0.72); border: 1px solid rgba(255,255,255,0.3); padding: 0.3rem 0.85rem; border-radius: 4px; margin: 0 0 1.1rem; }
+h1 { font-family: var(--display); font-weight: 400; text-transform: uppercase; font-size: clamp(2.1rem, 5.2vw, 3.5rem); line-height: 1.05; margin: 0 0 0.9rem; color: #ffffff; }
+.banner p.lead { margin: 0 0 1.8rem; font-size: 1.25rem; color: #ffffff; max-width: 46ch; }
+.cta { display: flex; flex-wrap: wrap; gap: 0.7rem; }
+.cta a { font-family: var(--body); font-weight: 700; text-transform: uppercase; letter-spacing: 0.045em; font-size: 1rem; text-decoration: none; padding: 0.8rem 0.95rem; border-radius: 8px; transition: transform 0.12s ease; }
+.cta a:hover { transform: translateY(-2px); }
+.cta .solid { border: 2px solid #ffffff; background: #ffffff; color: #0a1024; }
+.cta .outline { border: 2px solid #ffffff; background: rgba(7,11,22,0.45); color: #ffffff; }
+
+/* Terminal */
+.term { position: relative; background: var(--code-bg); border: 1px solid rgba(255,255,255,0.28); border-radius: 12px; overflow: hidden; font-family: var(--mono); font-size: 0.94rem; font-weight: 500; box-shadow: 0 30px 60px rgba(0,0,0,0.5); }
+.term .top { display: flex; gap: 0.4rem; padding: 0.6rem 0.8rem; border-bottom: 1px solid rgba(255,255,255,0.1); }
+.term .top i { width: 9px; height: 9px; border-radius: 50%; display: block; background: rgba(255,255,255,0.25); }
+.term pre { font-family: inherit; margin: 0; padding: 0.9rem; color: #eaf0fb; white-space: pre-wrap; word-break: break-word; line-height: 1.65; }
+.term .p { color: var(--blue-lite); }
+.term .ok { color: #4fe0a6; }
+
+/* Fact strip */
+.strip { border-bottom: 1px solid var(--line); background: var(--panel); }
+.strip .pad { display: flex; flex-wrap: wrap; gap: 0.4rem 2.4rem; padding-top: 0.95rem; padding-bottom: 0.95rem; font-size: 1.02rem; color: var(--ink-dim); }
+.strip b { font-family: var(--mono); color: var(--ink); font-weight: 700; }
+
+/* Sections */
+section { padding: 3.2rem 0 0; }
+/* Russo One is for the h1 only: it has one weight and its counters close up below about 30px. */
+h2 { font-family: var(--body); font-weight: 700; font-size: 1.95rem; line-height: 1.25; margin: 0 0 0.6rem; }
+.sub { color: var(--ink-dim); margin: 0 0 1.5rem; max-width: 64ch; }
+
+/* Package cards */
+.cards { display: grid; gap: 0.9rem; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.tile { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 1.15rem 1.2rem; overflow: hidden; transition: border-color 0.12s ease; }
+.tile::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: linear-gradient(90deg, var(--blue), var(--red)); opacity: 0.55; }
+.tile:hover { border-color: var(--blue-lite); }
+.tile h3 { font-family: var(--mono); font-size: 1.12rem; font-weight: 700; margin: 0 0 0.2rem; color: var(--blue-lite); }
+.tile .role { font-size: 0.96rem; font-weight: 700; color: var(--red-lite); display: block; margin-bottom: 0.5rem; }
+.tile p { margin: 0; color: var(--ink-dim); font-size: 1.05rem; }
+
+/* Arch picker */
+.seg { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 0.9rem; }
+.seg label { position: relative; }
+.seg input { position: absolute; opacity: 0; inset: 0; cursor: pointer; }
+.seg span { display: block; cursor: pointer; padding: 0.5rem 0.95rem; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); font-family: var(--mono); font-size: 0.98rem; font-weight: 500; color: var(--ink); overflow-wrap: anywhere; }
+.seg label:hover span { border-color: var(--blue-lite); color: var(--ink); }
+.seg input:checked + span { background: var(--blue-deep); border-color: var(--blue-lite); color: #ffffff; font-weight: 700; }
+.seg input:focus-visible + span { outline: 2px solid var(--blue-lite); outline-offset: 3px; }
+.devices { color: var(--ink-dim); font-size: 1.05rem; margin: 0 0 0.4rem; }
+.warn { color: var(--red-lite); font-weight: 700; font-size: 1.05rem; margin: 0 0 1.1rem; }
+
+/* Timeline steps */
+/* --dot-y is half the step heading's line box: the dot's vertical centre, and where the spine starts. */
+.timeline { --rail: 2.4rem; --spine-x: 0.72rem; --spine-w: 2px; --dot: 0.9rem; --dot-b: 3px; --h-size: 1.3rem; --h-lh: 1.4; --dot-y: calc(var(--h-size) * var(--h-lh) / 2); position: relative; padding-left: var(--rail); }
+.timeline::before { content: ""; position: absolute; left: var(--spine-x); top: var(--dot-y); bottom: 1.5rem; width: var(--spine-w); background: linear-gradient(var(--blue), var(--red)); }
+.tstep { position: relative; margin-bottom: 1.6rem; }
+/* Dot centred on the spine horizontally, and on the heading's first line vertically. */
+.tstep::before { content: ""; position: absolute; left: calc(var(--spine-x) + var(--spine-w) / 2 - var(--rail) - var(--dot) / 2 - var(--dot-b)); top: calc(var(--dot-y) - var(--dot) / 2 - var(--dot-b)); width: var(--dot); height: var(--dot); border-radius: 50%; background: var(--bg); border: var(--dot-b) solid var(--blue-lite); }
+.tstep h3 { font-family: var(--body); font-weight: 700; font-size: var(--h-size); line-height: var(--h-lh); margin: 0 0 0.55rem; }
+.codewrap { background: var(--code-bg); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.codebar { display: flex; justify-content: space-between; align-items: center; padding: 0.4rem 0.45rem 0.4rem 0.9rem; background: var(--panel); border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 0.92rem; font-weight: 500; color: var(--ink-dim); }
+.codewrap pre { margin: 0; padding: 0.9rem; overflow-x: auto; white-space: pre-wrap; word-break: break-word; color: #f0f4fc; line-height: 1.65; }
+.codewrap code { font-family: var(--mono); font-size: 1rem; font-weight: 500; }
+.copy { font: inherit; font-family: var(--body); font-size: 0.92rem; font-weight: 700; cursor: pointer; border: 1px solid #6d7fa6; background: transparent; color: var(--ink); border-radius: 6px; padding: 0.18rem 0.55rem; }
+.copy:hover { background: var(--red-deep); border-color: var(--red-deep); color: #ffffff; }
+.pre-note { color: var(--ink-dim); font-size: 1.05rem; margin: 0 0 0.5rem; }
+.tip { color: var(--ink-dim); font-size: 1.05rem; margin: 0.9rem 0 0; }
+
+/* Callout */
+.callout { margin-top: 1.6rem; border-radius: 12px; padding: 1px; background: linear-gradient(var(--angle), var(--blue), var(--red)); }
+.callout > div { background: var(--panel); border-radius: 11px; padding: 1.1rem 1.3rem; }
+.callout h3 { font-family: var(--body); font-weight: 700; font-size: 1.3rem; line-height: 1.4; margin: 0 0 0.4rem; }
+.callout p { margin: 0; color: var(--ink-dim); font-size: 1.05rem; }
+
+/* Link tiles */
+.links { display: grid; gap: 0.9rem; grid-template-columns: repeat(auto-fit, minmax(235px, 1fr)); }
+.links a { display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 1.1rem 1.2rem; text-decoration: none; color: var(--ink); transition: border-color 0.12s ease, transform 0.12s ease; }
+.links a:hover { border-color: var(--red); transform: translateY(-2px); }
+.links .nm { font-family: var(--mono); font-size: 1.08rem; font-weight: 700; color: var(--blue-lite); display: block; margin-bottom: 0.3rem; }
+.links .ds { color: var(--ink-dim); font-size: 1.05rem; }
+
+p code, .ds code, .devices code, .tip code, .sub code, .callout code { background: rgba(77,148,255,0.16); padding: 0.1em 0.35em; border-radius: 4px; font-family: var(--mono); font-size: 0.93em; font-weight: 500; color: var(--ink); white-space: nowrap; }
+a { color: var(--blue-lite); text-underline-offset: 3px; }
+a:hover { color: var(--red-lite); }
+footer { margin-top: 3.2rem; border-top: 1px solid var(--line); }
+footer .pad { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; padding-top: 1.3rem; padding-bottom: 2.6rem; font-size: 1.02rem; color: var(--ink-dim); }
+/* 1080px: below this the text column is too narrow to hold both buttons on one row. */
+@media (max-width: 1080px) {
+  .banner .pad { grid-template-columns: minmax(0, 1fr); gap: 2rem; padding-top: 2.4rem; padding-bottom: 2.4rem; }
+  /* Stacked, the banner is tall and narrow and the tilted slab would cut behind the text: fill the box instead. */
+  .banner::before { inset: 0; height: auto; transform: none; clip-path: none; background: linear-gradient(165deg, #0a55d0, #6b2f9e 55%, #a81250); }
+  .banner::after { display: none; }
+}
+@media (max-width: 480px) {
+  .pad { padding: 0 1.15rem; }
+  h2 { font-size: 1.7rem; }
+  .timeline { --rail: 1.9rem; --spine-x: 0.5rem; }
+  .term { font-size: 0.9rem; }
+  .codewrap code { font-size: 0.94rem; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none; } html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+
+<header class="banner">
+  <div class="pad">
+    <div>
+      <p class="tag">OpenWRT package feed</p>
+      <h1>OpenZiti for OpenWRT</h1>
+      <p class="lead">Your TV cannot run a zero-trust client. Your router can. This is zero trust network access
+         (ZTNA) for OpenWRT: enroll the router once and the printer, the camera and the guest reach the overlay
+         through it, in full tunnel or split tunnel, with no inbound port and no VPN server to run.</p>
+      <div class="cta">
+        <a class="solid" href="#install">Install on your router</a>
+        <a class="outline" href="https://github.com/openziti/ziti-openwrt">View source on GitHub</a>
+      </div>
+    </div>
+    <div class="term">
+      <div class="top"><i></i><i></i><i></i></div>
+<pre><span class="p">root@router:~#</span> opkg update
+Downloading https://openziti.io/ziti-openwrt/.../Packages.gz
+<span class="ok">Signature check passed.</span>
+<span class="p">root@router:~#</span> opkg install ziti-edge-tunnel luci-app-ziti
+Installing ziti-edge-tunnel (1.18.1) ...
+Installing luci-app-ziti (0.1.0) ...
+<span class="ok">Configuring ziti-edge-tunnel.</span></pre>
+    </div>
+  </div>
+</header>
+
+<div class="strip">
+  <div class="pad">
+    <span>Built for <b>OpenWRT 23.05.x</b></span>
+    <span>Signed with <b>usign</b></span>
+    <span><b>5</b> architectures in this feed</span>
+    <span>License <b>Apache-2.0</b></span>
+  </div>
+</div>
+
+<main class="pad">
+
+<section id="packages">
+  <h2>What's in the feed</h2>
+  <p class="sub">Start with <code>ziti-edge-tunnel</code> and <code>luci-app-ziti</code>. You only need
+     <code>ziti-router</code> if this device is going to be an OpenZiti edge router itself.</p>
+  <div class="cards">
+    <div class="tile">
+      <h3>ziti-edge-tunnel</h3><span class="role">Start here</span>
+      <p>Joins a Ziti network, and can host services on it as well as reach them. Brings its own DNS resolver.</p>
+    </div>
+    <div class="tile">
+      <h3>luci-app-ziti</h3><span class="role">Start here</span>
+      <p>Enroll identities and watch the tunneler under Services, OpenZiti in LuCI.</p>
+    </div>
+    <div class="tile">
+      <h3>ziti-router</h3><span class="role">Optional</span>
+      <p>Runs an edge router on the device. Enrolls separately from the tunneler. aarch64 and x86_64 only.</p>
+    </div>
+    <div class="tile">
+      <h3>llhttp9</h3><span class="role">Dependency</span>
+      <p>The HTTP parser the tunneler links against. opkg installs it for you.</p>
+    </div>
+  </div>
+</section>
+
+<section id="arch">
+  <h2>Find your architecture</h2>
+  <p class="sub">Run <code>opkg print-architecture</code> on the router and pick the exact match. The commands
+     below follow your choice.</p>
+  <div class="seg">
+    <label>
+      <input type="radio" name="arch" value="aarch64_cortex-a53_neon-vfpv4" data-devices="GL.iNet QSDK firmware: GL-BE3600, GL-AXT1800" checked>
+      <span>aarch64_cortex-a53_neon-vfpv4</span>
+    </label>
+    <label>
+      <input type="radio" name="arch" value="aarch64_cortex-a53" data-devices="GL-MV1000, NanoPi R2S, FriendlyELEC NEO3, ESPRESSObin, MACCHIATObin">
+      <span>aarch64_cortex-a53</span>
+    </label>
+    <label>
+      <input type="radio" name="arch" value="x86_64" data-devices="64-bit x86 routers and virtual machines">
+      <span>x86_64</span>
+    </label>
+    <label>
+      <input type="radio" name="arch" value="arm_cortex-a7_neon-vfpv4" data-devices="GL.iNet IPQ4018/4019: GL-B1300, GL-AP1300, GL-S1300" data-norouter="1">
+      <span>arm_cortex-a7_neon-vfpv4</span>
+    </label>
+    <label>
+      <input type="radio" name="arch" value="mipsel_24kc" data-devices="GL.iNet MT7621: GL-MT1300, GL-AR750S, GL-X750, GL-AR300M v2" data-norouter="1">
+      <span>mipsel_24kc</span>
+    </label>
+  </div>
+  <p class="devices"><span id="devices">GL.iNet QSDK firmware: GL-BE3600, GL-AXT1800</span> &middot;
+     <a id="archlink" href="aarch64_cortex-a53_neon-vfpv4/">browse the feed directory</a></p>
+  <p class="warn" id="warn" hidden>Experimental target: the tunneler and the LuCI app only, no edge router.</p>
+  <p class="sub">No exact match? <a href="https://github.com/openziti/ziti-openwrt/blob/main/docs/compatibility.md">The
+     compatibility guide</a> says which labels are safe to substitute and which need their own build. Do not guess
+     at the nearest-looking one.</p>
+</section>
+
+<section id="install">
+  <h2>Install on your router</h2>
+  <p class="sub">SSH in as root. The first command needs <code>wget</code> and <code>usign</code>; most OpenWRT
+     builds ship both.</p>
+  <div class="timeline">
+    <div class="tstep">
+      <h3>Install the feed's public key</h3>
+      <p class="pre-note">This feed's key fingerprint is <code>c3a0da17dfbd6dba</code>, published in the repo as
+         <a href="https://github.com/openziti/ziti-openwrt/blob/main/docs/pub.key">docs/pub.key</a>. The snippet
+         compares it for you and installs nothing if it does not match. If it prints KEY CHECK FAILED, stop
+         here rather than running the next step. <code>wget</code> rather than <code>curl</code>, because a
+         stock OpenWRT image has only the former.</p>
+      <div class="codewrap">
+        <div class="codebar"><span>root@router</span><button class="copy" type="button" data-copy="step1">Copy</button></div>
+<pre><code id="step1">mkdir -p /etc/opkg/keys
+wget -qO /tmp/pub.key https://openziti.io/ziti-openwrt/pub.key
+KEYID=$(usign -F -p /tmp/pub.key 2>/dev/null)
+if [ "$KEYID" = "c3a0da17dfbd6dba" ]; then
+  mv /tmp/pub.key /etc/opkg/keys/$KEYID
+  echo "Signing key installed."
+else
+  echo "KEY CHECK FAILED (got '$KEYID'). Stop here; do not add the feed."
+  rm -f /tmp/pub.key
+fi</code></pre>
+      </div>
+    </div>
+    <div class="tstep">
+      <h3>Add the OpenZiti feed</h3>
+      <div class="codewrap">
+        <div class="codebar"><span>root@router</span><button class="copy" type="button" data-copy="step2">Copy</button></div>
+<pre><code id="step2">echo "src/gz openziti https://openziti.io/ziti-openwrt/<span id="archslug">aarch64_cortex-a53_neon-vfpv4</span>" &gt;&gt; /etc/opkg/customfeeds.conf</code></pre>
+      </div>
+    </div>
+    <div class="tstep">
+      <h3>Update the lists and install</h3>
+      <p class="pre-note" id="routernote">Only want the tunneler and the LuCI app? Leave <code>ziti-router</code>
+         off the second line.</p>
+      <div class="codewrap">
+        <div class="codebar"><span>root@router</span><button class="copy" type="button" data-copy="step3">Copy</button></div>
+<pre><code id="step3">opkg update
+opkg install ziti-edge-tunnel luci-app-ziti<span id="routerpkg"> ziti-router</span></code></pre>
+      </div>
+      <p class="tip">On GL.iNet QSDK the packages already carry the architecture label the firmware expects, so
+         nothing needs repacking.</p>
+    </div>
+  </div>
+
+  <div class="callout">
+    <div>
+      <h3>Then enroll an identity</h3>
+      <p>The tunneler will not start without one. You need a one-time enrollment token from your OpenZiti
+         controller; feed it to the router under Services, OpenZiti, Identities in LuCI, or over SSH.
+         <a href="https://github.com/openziti/ziti-openwrt/blob/main/docs/installing.md#enrolling-an-identity">Both
+         paths, and how to check the tunnel is up</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section id="verify">
+  <h2>Signing key and feed details</h2>
+  <div class="links">
+    <a href="https://openziti.io/ziti-openwrt/pub.key">
+      <span class="nm">pub.key</span>
+      <span class="ds">The public key opkg uses to verify this feed. <code>usign -F -p pub.key</code> prints its
+            fingerprint, which must be <code>c3a0da17dfbd6dba</code>.</span>
+    </a>
+    <a href="https://openziti.io/ziti-openwrt/feed-info.json">
+      <span class="nm">feed-info.json</span>
+      <span class="ds">When the feed was built, its base URL, and the package count and signing status per
+            architecture.</span>
+    </a>
+  </div>
+</section>
+
+<section id="docs">
+  <h2>Documentation</h2>
+  <div class="links">
+    <a href="https://github.com/openziti/ziti-openwrt/blob/main/docs/installing.md">
+      <span class="nm">installing.md</span>
+      <span class="ds">Enroll your first identity in LuCI or over SSH, check the tunnel is up, and uninstall
+            cleanly.</span>
+    </a>
+    <a href="https://github.com/openziti/ziti-openwrt/blob/main/docs/compatibility.md">
+      <span class="nm">compatibility.md</span>
+      <span class="ds">OpenWRT versions and architecture labels, including the experimental builds.</span>
+    </a>
+    <a href="https://github.com/openziti/ziti-openwrt/blob/main/docs/install-gl-inet.md">
+      <span class="nm">install-gl-inet.md</span>
+      <span class="ds">QSDK firmware, and getting OpenZiti back after a GL firmware upgrade wipes it.</span>
+    </a>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="pad">
+    <span><a href="https://github.com/openziti/ziti-openwrt">openziti/ziti-openwrt</a> &middot; Apache-2.0</span>
+    <span><a href="https://openziti.io/ziti-openwrt/feed-info.json">feed-info.json</a></span>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var slug = document.getElementById('archslug');
+  var link = document.getElementById('archlink');
+  var devices = document.getElementById('devices');
+  var warn = document.getElementById('warn');
+  var routerpkg = document.getElementById('routerpkg');
+  var routernote = document.getElementById('routernote');
+  var radios = document.querySelectorAll('input[name=arch]');
+  function update(t) {
+    var noRouter = t.getAttribute('data-norouter') === '1';
+    slug.textContent = t.value;
+    link.setAttribute('href', 'https://openziti.io/ziti-openwrt/' + t.value + '/');
+    devices.textContent = t.getAttribute('data-devices');
+    warn.hidden = !noRouter;
+    routernote.hidden = noRouter;
+    routerpkg.textContent = noRouter ? '' : ' ziti-router';
+  }
+  for (var i = 0; i < radios.length; i++) {
+    radios[i].addEventListener('change', function (e) { update(e.target); });
+    // Initial state: the selected radio may not be the default one, and a single-arch page never fires change.
+    if (radios[i].checked) update(radios[i]);
+  }
+  var buttons = document.querySelectorAll('.copy');
+  for (var j = 0; j < buttons.length; j++) {
+    buttons[j].addEventListener('click', function (e) {
+      var btn = e.currentTarget;
+      var text = document.getElementById(btn.getAttribute('data-copy')).innerText;
+      navigator.clipboard.writeText(text).then(function () {
+        btn.textContent = 'Copied';
+        setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+      });
+    });
+  }
+})();
+</script>
+
+</body>
+</html>
