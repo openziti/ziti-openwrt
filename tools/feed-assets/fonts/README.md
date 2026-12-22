@@ -9,9 +9,10 @@ is about to change.
 |---|---|---|---|
 | `russo-one.woff2` | Russo One, weight 400 | Jovanny Lemonad (jovanny.ru) | OFL-1.1, `OFL-russo-one.txt` |
 | `open-sans.woff2` | Open Sans, variable, weights 300-800 | The Open Sans Project Authors | OFL-1.1, `OFL-open-sans.txt` |
+| `jetbrains-mono.woff2` | JetBrains Mono, variable, weights 400-700 | The JetBrains Mono Project Authors | OFL-1.1, `OFL-jetbrains-mono.txt` |
 
-Both are the **latin subset only**, taken from the woff2 files Google Fonts serves, which is
-why they are 7 KB and 47 KB rather than several hundred. Together they cover U+0000-00FF plus
+All are the **latin subset only**, taken from the woff2 files Google Fonts serves, which is
+why they are 7 KB, 47 KB and 31 KB rather than several hundred. They each cover U+0000-00FF plus
 the usual punctuation; the page has no other scripts in it.
 
 To refresh them, fetch the stylesheet with a browser user-agent and take the `latin`
@@ -19,7 +20,7 @@ To refresh them, fetch the stylesheet with a browser user-agent and take the `la
 
 ```sh
 curl -fsSL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \
-  "https://fonts.googleapis.com/css2?family=Russo+One&family=Open+Sans:wght@400;600;700&display=swap"
+  "https://fonts.googleapis.com/css2?family=Russo+One&family=Open+Sans:wght@400;600;700&family=JetBrains+Mono:wght@400..700&display=swap"
 ```
 
 The `unicode-range` in the page's `@font-face` rules must stay in step with the subset you

@@ -224,7 +224,7 @@ docker run --rm --entrypoint /bin/sh \
         echo "    verified $n signed target(s)"
     '
 
-# Static assets the landing page references (the two self-hosted fonts).
+# Static assets the landing page references (the three self-hosted fonts).
 if [ -d "$SCRIPT_DIR/feed-assets" ]; then
     cp -a "$SCRIPT_DIR/feed-assets/." "$FEED_NEW/"
     echo "==> Published feed assets"
