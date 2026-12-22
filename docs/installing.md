@@ -3,6 +3,14 @@
 End-to-end how-to for getting `ziti-edge-tunnel` (and optionally
 `ziti-router` and `luci-app-ziti`) running on an OpenWRT device.
 
+**Why put it on the router.** This gives you zero trust network access (ZTNA) for a whole LAN at once. OpenZiti
+reaches a service only from an enrolled identity, and most of what is on a network will never run a client: a TV,
+a printer, a console, a camera, a guest's phone, a work laptop you do not administer. Enroll the router once and
+all of them reach the overlay through it, in full tunnel or split tunnel, with no inbound port open and no VPN
+server to run. The router holds the identity, so the overlay authorizes the router rather than each device behind
+it. The boot guard proves the tunnel carries traffic before it closes the direct path, so losing the overlay never
+means losing the internet.
+
 > **GL.iNet QSDK users:** if your device reports `aarch64_cortex-a53_neon-vfpv4`
 > from `opkg print-architecture` (GL-BE3600, GL-MT6000, and similar QSDK-based
 > firmware), use the `aarch64_cortex-a53_neon-vfpv4` feed below. The public feed
