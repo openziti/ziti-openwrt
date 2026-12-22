@@ -10,19 +10,19 @@
 /* Self-hosted so the page makes no external request. Latin subsets, OFL-1.1, see fonts/. */
 @font-face {
   font-family: "Russo One";
-  src: url("fonts/russo-one.woff2") format("woff2");
+  src: url("@@BASE_URL@@/fonts/russo-one.woff2") format("woff2");
   font-weight: 400; font-style: normal; font-display: swap;
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
   font-family: "Open Sans";
-  src: url("fonts/open-sans.woff2") format("woff2");
+  src: url("@@BASE_URL@@/fonts/open-sans.woff2") format("woff2");
   font-weight: 300 800; font-style: normal; font-display: swap;
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
   font-family: "JetBrains Mono";
-  src: url("fonts/jetbrains-mono.woff2") format("woff2");
+  src: url("@@BASE_URL@@/fonts/jetbrains-mono.woff2") format("woff2");
   font-weight: 400 700; font-style: normal; font-display: swap;
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
@@ -175,8 +175,9 @@ footer .pad { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     <div>
       <p class="tag">OpenWRT package feed</p>
       <h1>OpenZiti for OpenWRT</h1>
-      <p class="lead">Connect your router to an OpenZiti network. The tunneler runs on the router itself, and you
-         enroll identities and watch it from LuCI.</p>
+      <p class="lead">Your TV cannot run a zero-trust client. Your router can. This is zero trust network access
+         (ZTNA) for OpenWRT: enroll the router once and the printer, the camera and the guest reach the overlay
+         through it, in full tunnel or split tunnel, with no inbound port and no VPN server to run.</p>
       <div class="cta">
         <a class="solid" href="#install">Install on your router</a>
         <a class="outline" href="https://github.com/openziti/ziti-openwrt">View source on GitHub</a>
@@ -257,7 +258,7 @@ Installing luci-app-ziti (0.1.0) ...
     </label>
   </div>
   <p class="devices"><span id="devices">GL.iNet QSDK firmware: GL-BE3600, GL-AXT1800</span> &middot;
-     <a id="archlink" href="aarch64_cortex-a53_neon-vfpv4/">browse the feed directory</a></p>
+     <a id="archlink" href="@@BASE_URL@@/aarch64_cortex-a53_neon-vfpv4/">browse the feed directory</a></p>
   <p class="warn" id="warn" hidden>Experimental target: the tunneler and the LuCI app only, no edge router.</p>
   <p class="sub">No exact match? <a href="https://github.com/openziti/ziti-openwrt/blob/main/docs/compatibility.md">The
      compatibility guide</a> says which labels are safe to substitute and which need their own build. Do not guess
@@ -325,12 +326,12 @@ opkg install ziti-edge-tunnel luci-app-ziti<span id="routerpkg"> ziti-router</sp
 <section id="verify">
   <h2>Signing key and feed details</h2>
   <div class="links">
-    <a href="pub.key">
+    <a href="@@BASE_URL@@/pub.key">
       <span class="nm">pub.key</span>
       <span class="ds">The public key opkg uses to verify this feed. <code>usign -F -p pub.key</code> prints its
             fingerprint, which must be <code>@@KEY_FPR@@</code>.</span>
     </a>
-    <a href="feed-info.json">
+    <a href="@@BASE_URL@@/feed-info.json">
       <span class="nm">feed-info.json</span>
       <span class="ds">When the feed was built, its base URL, and the package count and signing status per
             architecture.</span>
@@ -378,7 +379,7 @@ opkg install ziti-edge-tunnel luci-app-ziti<span id="routerpkg"> ziti-router</sp
   function update(t) {
     var noRouter = t.getAttribute('data-norouter') === '1';
     slug.textContent = t.value;
-    link.setAttribute('href', t.value + '/');
+    link.setAttribute('href', '@@BASE_URL@@/' + t.value + '/');
     devices.textContent = t.getAttribute('data-devices');
     warn.hidden = !noRouter;
     routernote.hidden = noRouter;
