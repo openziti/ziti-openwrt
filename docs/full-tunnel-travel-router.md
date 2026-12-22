@@ -476,6 +476,76 @@ nslookup example.com             <dnsmasq-ip>   # -> still resolves via dnsmasq'
 ```
 Bulletproof proof: stop ZET -> the two Ziti-domain lookups fail, `example.com` still resolves.
 
+### 4.8 Private DNS: stop the local network reading your lookups
+
+Everything above leaves one hole, and it only opens when you actually travel. dnsmasq forwards to whichever
+resolvers the uplink's DHCP hands it. At home those are yours. On a hotel or airport network they are the
+operator's, so every name your clients look up is in their logs -- a full list of what you touch, in cleartext,
+tied to whatever identity you gave at check-in. The traffic is tunneled; the metadata is not. Nothing in the
+full-tunnel setup prevents this, and it happens with no config change the moment you join.
+
+`dns_privacy` closes it by taking dnsmasq off the DHCP-provided resolvers and pointing it at one of yours,
+reached over the tunnel.
+
+**Do not point it at your home resolver's LAN address.** That address is only meaningful at home. On the road,
+either the network you joined uses a different subnet and DNS dies, or it uses the same one -- `192.168.1.0/24`
+is among the most common consumer LANs there is -- and the address resolves to a stranger's machine on the
+hotel network, which you then hand your whole query stream. Either way the local route wins, because it is more
+specific than the `/1` wildcard intercept.
+
+Give the resolver its own address on the overlay instead. `198.18.0.0/15` is the RFC 2544 benchmarking range:
+never routed on the internet, never used by a consumer LAN, so no network you join can shadow it.
+
+```
+# Controller: a service for the home resolver, port 53 only. A wide-open host config on an exit that sits
+# inside the home LAN would be a way into every machine on it; this one reaches one address on one port.
+ziti edge create config home-dns-intercept intercept.v1 \
+  '{"protocols":["udp","tcp"],"addresses":["198.18.53.53/32"],"portRanges":[{"low":53,"high":53}]}'
+ziti edge create config home-dns-host host.v1 \
+  '{"protocol":"udp","forwardProtocol":true,"allowedProtocols":["udp","tcp"],"address":"192.168.1.5","port":53}'
+ziti edge create service home-dns-svc -c home-dns-intercept,home-dns-host -a home-dns-services
+ziti edge create service-policy home-dns-bind Bind \
+  --service-roles '#home-dns-services' --identity-roles '#internet-exit' --semantic AnyOf
+ziti edge create service-policy home-dns-dial Dial \
+  --service-roles '#home-dns-services' --identity-roles '#travel-clients' --semantic AnyOf
+```
+```
+# Travel router:
+uci set ziti.main.dns_privacy='1'
+uci set ziti.main.dns_privacy_server='198.18.53.53'
+uci commit ziti
+/etc/init.d/ziti-guard restart
+```
+
+Unlike 4.7, this one REPLACES general DNS rather than adding to it, so it can take DNS down -- which is why the
+watchdog owns it rather than the init script. It probes the private server every tick and applies the change
+only while that server answers; the moment it stops, dnsmasq goes back on the local resolvers. A fall-open and
+a `/etc/init.d/ziti-edge-tunnel stop` both revert it too, because the private server is reachable only through
+the tunnel and restoring the internet while losing DNS is the one failure the guard exists to prevent.
+
+That fallback is also the captive portal story. A portal works by hijacking DNS, so a pinned upstream it cannot
+see would mean no portal page and no way online at all. Here the probe fails, dnsmasq falls back, the portal
+appears, you sign in, and the next good tick re-arms. Nothing to remember and nothing to toggle by hand.
+
+Controller hostnames are deliberately still resolved against the DHCP-learned servers while this is on. That is
+not an oversight: controller resolution has to happen before there is a tunnel, and the private server is only
+reachable through one, so asking it first would mean no controller, no tunnel, no resolver, forever. The local
+network sees the controller hostname looked up at boot, which it would see from ZET anyway.
+
+Verify:
+```
+nslookup a-home-only-name 198.18.53.53   # answers -- proves the query reached the resolver AT HOME
+nslookup a-home-only-name 1.1.1.1        # NXDOMAIN -- proves the first answer was not public DNS
+```
+Then prove the fallback, which is the test that matters:
+```
+nft insert rule inet fw4 output ip daddr 198.18.53.53 drop   # simulate the exit dying, or a portal
+# within ~2 watchdog ticks: "private-dns: back on the uplink's resolvers", and client DNS still resolves
+nft -a list chain inet fw4 output | grep 198.18   # then delete the rule by handle; it re-arms on its own
+```
+An appended rule is not enough -- the `output` chain accepts established traffic earlier, so the rule must be
+inserted at the top or it never matches and the test silently passes.
+
 ---
 
 ## 5. Part D -- Test and verify

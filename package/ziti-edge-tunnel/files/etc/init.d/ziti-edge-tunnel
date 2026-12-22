@@ -110,6 +110,15 @@ start_service() {
 	[ -x "$GUARD" ] && "$GUARD" dns-sync >/dev/null 2>&1
 }
 
+# Private DNS forwards dnsmasq to a server that only the tunnel can reach, so a
+# stopped tunnel must put the uplink's own resolvers back. The watchdog would
+# get there on its next tick, but it may be disabled or stopped too, and the gap
+# is a DNS outage. Reverting here makes "stop the tunnel" always safe.
+stop_service() {
+	[ -x "$GUARD" ] && "$GUARD" dns-direct "tunnel stopped" >/dev/null 2>&1
+	return 0
+}
+
 reload_service() {
 	stop
 	start

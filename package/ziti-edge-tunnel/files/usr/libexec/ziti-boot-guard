@@ -285,6 +285,25 @@ cfg_dns_domains() {
 # Validated: this value is written straight into a dnsmasq `server=` line, and
 # dnsmasq refuses its whole config on a malformed one, which on OpenWRT takes
 # DHCP down with DNS.
+# Private DNS: forward dnsmasq to our own resolver instead of the ones the
+# uplink's DHCP handed out, so an untrusted local network never sees the
+# queries. Off unless BOTH the switch is on and a valid server is configured --
+# a typo in the address leaves DNS exactly as it was rather than breaking it.
+cfg_dns_privacy_server() {
+	local n; n=$(uci_get dns_privacy_server)
+	[ -n "$n" ] || return 0
+	if ! is_ipv4 "$n"; then
+		log "config: dns_privacy_server='$n' is not an IPv4 address; private DNS stays off"
+		return 0
+	fi
+	echo "$n"
+}
+cfg_dns_privacy() {
+	local v; v=$(uci_get dns_privacy)
+	is_true "${v:-0}" || { echo 0; return 0; }
+	[ -n "$(cfg_dns_privacy_server)" ] && echo 1 || echo 0
+}
+
 cfg_dns_resolver() {
 	local n; n=$(uci_get dns_resolver_ip)
 	if [ -n "$n" ] && ! is_ipv4 "$n"; then
@@ -331,16 +350,26 @@ list_controllers() {
 # OpenWrt paths) plus any plain server= entries in dnsmasq's own config.
 # Loopback and ZET's resolver are dropped; per-domain `/dom/ip` and `ip#port`
 # entries fall out at the address filter.
+#
+# The DHCP-learned servers are read even while private DNS has taken dnsmasq
+# off them, and the private DNS server is dropped. That is deliberate, and it
+# is what keeps private DNS from deadlocking the boot: this list exists to
+# resolve CONTROLLER hostnames, which has to happen before there is a tunnel,
+# and the private server is reachable only THROUGH the tunnel. Asking it first
+# would mean no controller, so no tunnel, so no resolver, forever. The cost is
+# that the local network sees the controller hostname looked up at boot, which
+# is unavoidable anyway -- ZET itself has to resolve it the same way.
 upstream_dns() {
-	local f rip
+	local f rip priv
 	rip=$(cfg_dns_resolver)
+	priv=$(cfg_dns_privacy_server)
 	{
 		for f in /tmp/resolv.conf.d/resolv.conf.auto /tmp/resolv.conf.auto; do
 			[ -r "$f" ] && awk '$1 == "nameserver" {print $2}' "$f"
 		done
 		uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | tr ' ' '\n'
 	} | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | grep -v '^127\.' | grep -vxF "$rip" \
-		| awk '!seen[$0]++' | head -n 3
+		| grep -vxF "${priv:-:}" | awk '!seen[$0]++' | head -n 3
 }
 
 # Resolve a hostname to IPv4 addresses, one per line, by asking the upstream
@@ -1065,6 +1094,82 @@ fw_forwarding_on() {
 	return 1
 }
 
+# The addresses ZET decided must never be tunneled: controllers and edge
+# routers, which it pins as /32 host routes on the uplink so its own control
+# channel cannot be swallowed by its own wildcard intercept. Read back out of
+# the kernel rather than kept as a second list in UCI, because that list would
+# drift -- an edge router added, moved or retired on the controller is covered
+# here the moment ZET re-pins it, with nothing to maintain.
+#
+# A bare dotted quad in the first field is a host route. "default" and any
+# prefixed route (a.b.c.d/nn) do not match, and ziti0 routes are excluded, so
+# what is left is exactly the pinned set.
+pinned_bypasses() {
+	ip route show 2>/dev/null \
+		| awk '$1 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ && $0 !~ / dev ziti0( |$)/ {print $1}' \
+		| sort -u
+}
+
+# Full mode closes lan->wan, which would also cut LAN clients off from those
+# same pinned addresses. Blocking them is defensible -- a client is not a Ziti
+# endpoint and has no business talking to a controller -- but it is not what
+# the operator asked for, and the cost of allowing them is small: the local
+# network learns that you talk to one address it can already see you reach, and
+# the controller learns a client address it already knows from ZET's own
+# connection to it.
+#
+# So full mode keeps a narrow accept for exactly those addresses. These are
+# `config rule` entries, not a forwarding, because fw4 evaluates a src+dest
+# rule in the zone's forward chain whether or not a zone forwarding exists --
+# which is the whole point, since the forwarding is what full mode removes.
+#
+# Each rule is named ziti-ctrl-<ip> so a resync removes precisely its own and
+# never an operator's. Called with 1 to install the current set, 0 to remove
+# every one of ours. Returns 0 when it changed something.
+CTRL_RULE_PREFIX="ziti-ctrl-"
+ctrl_bypass_rules() {
+	local want="$1" ip have changed=1 i c n keep
+	# Remove ours that are no longer wanted. Walked backwards: deleting by
+	# index renumbers everything after it.
+	c=$(uci -q show firewall 2>/dev/null | grep -c '=rule$'); [ -n "$c" ] || c=0
+	i=$((c-1))
+	keep=""
+	[ "$want" = 1 ] && keep=$(pinned_bypasses)
+	while [ "$i" -ge 0 ]; do
+		n=$(uci -q get "firewall.@rule[$i].name" 2>/dev/null)
+		case "$n" in
+			"$CTRL_RULE_PREFIX"*)
+				ip=${n#"$CTRL_RULE_PREFIX"}
+				if ! echo "$keep" | grep -qxF "$ip"; then
+					uci delete "firewall.@rule[$i]" 2>/dev/null && changed=0
+				fi
+				;;
+		esac
+		i=$((i-1))
+	done
+	[ "$want" = 1 ] || return "$changed"
+	# Add the ones not already there.
+	for ip in $keep; do
+		is_ipv4 "$ip" || continue
+		have=0
+		c=$(uci -q show firewall 2>/dev/null | grep -c '=rule$'); [ -n "$c" ] || c=0
+		i=0
+		while [ "$i" -lt "$c" ]; do
+			[ "$(uci -q get "firewall.@rule[$i].name" 2>/dev/null)" = "$CTRL_RULE_PREFIX$ip" ] && { have=1; break; }
+			i=$((i+1))
+		done
+		[ "$have" = 1 ] && continue
+		n=$(uci add firewall rule) || continue
+		uci set "firewall.$n.name=$CTRL_RULE_PREFIX$ip"
+		uci set "firewall.$n.src=lan"
+		uci set "firewall.$n.dest=wan"
+		uci set "firewall.$n.dest_ip=$ip"
+		uci set "firewall.$n.target=ACCEPT"
+		changed=0
+	done
+	return "$changed"
+}
+
 # The older full-tunnel recipe in the docs adds a firewall rule named
 # block-dns-leak-wan, a REJECT on dnsmasq's upstream queries leaving via WAN.
 # It is right while the tunnel carries traffic and catastrophic after a
@@ -1107,6 +1212,10 @@ ensure_lan_wan_locked() {
 		log "fall-open: restored lan->wan forwarding"
 	fi
 	dns_leak_rule 0 && { changed=1; log "fall-open: disabled the block-dns-leak-wan rule"; }
+	# lan->wan is back, so the narrow accepts for the pinned addresses are
+	# redundant. Removed rather than left lying around, so the only time those
+	# rules exist is the only time they do anything.
+	ctrl_bypass_rules 0 && changed=1
 	if [ "$changed" = 1 ]; then
 		uci commit firewall
 		/etc/init.d/firewall reload >/dev/null 2>&1
@@ -1143,13 +1252,18 @@ close_lan_wan_locked() {
 	if ! fw_forwarding_on lan "$FW_ZONE_NAME"; then
 		return 0
 	fi
+	# Install the narrow accepts BEFORE removing the forwarding, so there is no
+	# window in which a client's path to a controller is gone. Resynced on every
+	# call, which is how a newly pinned edge router gets covered.
+	local resynced=0 closed=0
+	ctrl_bypass_rules 1 && { removed=1; resynced=1; }
 	c=$(uci -q show firewall 2>/dev/null | grep -c '=forwarding$'); [ -n "$c" ] || c=0
 	i=$((c-1))
 	while [ "$i" -ge 0 ]; do
 		s=$(uci -q get "firewall.@forwarding[$i].src"  2>/dev/null)
 		d=$(uci -q get "firewall.@forwarding[$i].dest" 2>/dev/null)
 		if [ "$s" = "lan" ] && [ "$d" = "wan" ]; then
-			uci delete "firewall.@forwarding[$i]" 2>/dev/null && removed=1
+			uci delete "firewall.@forwarding[$i]" 2>/dev/null && { removed=1; closed=1; }
 		fi
 		i=$((i-1))
 	done
@@ -1157,7 +1271,13 @@ close_lan_wan_locked() {
 	if [ "$removed" = 1 ]; then
 		uci commit firewall
 		/etc/init.d/firewall reload >/dev/null 2>&1
-		log "verified: tunnel carries data for clients, removed lan->wan forwarding (fail-closed)"
+		# Two different events reach here. Reporting the close on a tick that
+		# only picked up a new edge router would be a lie in the log, and this
+		# log is what gets read after a black-hole.
+		[ "$closed" = 1 ] && \
+			log "verified: tunnel carries data for clients, removed lan->wan forwarding (fail-closed)"
+		[ "$closed" != 1 ] && [ "$resynced" = 1 ] && \
+			log "full mode: resynced the direct accepts for pinned controller/router addresses [$(pinned_bypasses | tr '\n' ' ')]"
 	fi
 }
 
@@ -1191,6 +1311,11 @@ fall_open() {
 	snapshot_log "$reason"
 	log "FALL-OPEN ($reason): restoring direct internet"
 	ensure_lan_wan
+	# The private DNS server is reachable only through the tunnel, so leaving
+	# dnsmasq pointed at it while falling open would restore the internet and
+	# lose DNS -- the one failure the whole guard exists to prevent. Reverted
+	# first, before anything slower.
+	dns_privacy_revert "fall-open: $reason"
 	# Preferred path: divert around the tunnel without stopping it, so the
 	# overlay SSH service stays up and the box stays reachable. Only while the
 	# tunnel process is running: with none there is nothing to divert around,
@@ -1441,6 +1566,12 @@ cmd_watchdog() {
 		interval=$(cfg_wd_interval); fails=$(cfg_wd_fails)
 		# A running tunnel means somebody started it; a LuCI stop marker is stale.
 		if [ -e "$USER_STOP_FILE" ] && zet_running; then rm -f "$USER_STOP_FILE"; fi
+		# Private DNS is arm/revert on its own probe, outside the health branch
+		# below, because it has to be reverted in exactly the states that branch
+		# does not run in: split mode, ZET absent, no intercept, verify off. In
+		# every one of those the privacy server is unreachable, and leaving
+		# dnsmasq on it would take DNS down with no watchdog looking.
+		dns_privacy_tick
 		# Guard whenever a wildcard intercept is actually live -- route-based, not
 		# UCI-flag-based -- so a full-tunnel set up by an enrolled identity (no
 		# tunnel_mode flag) is protected exactly the same as the LuCI toggle.
@@ -1604,6 +1735,103 @@ cmd_watchdog() {
 	done
 }
 
+# ---- private DNS ----
+# Take dnsmasq off the resolvers the uplink's DHCP handed it and point it at
+# our own, so an untrusted local network cannot read the names our clients look
+# up. Unlike dns_sync, which only ever ADDS per-domain forwards and therefore
+# cannot break anything, this REPLACES general DNS and so can. Every safeguard
+# below exists because of that asymmetry:
+#
+#   - it is applied only while the privacy server actually answers,
+#   - it is reverted the moment it stops answering, by the watchdog,
+#   - it is reverted on fall-open and when the tunnel is stopped,
+#   - what it wrote is remembered in ziti.main.managed_privacy_dns, so a revert
+#     removes exactly its own entries and leaves any the user added alone.
+#
+# The revert-on-failure is also the captive portal story. A portal works by
+# hijacking DNS, so a pinned upstream it cannot see means no portal page and no
+# way online at all. Here the probe just fails, dnsmasq goes back on the local
+# resolvers, the portal appears, and the next good tick re-arms.
+PRIVACY_DNS_LAST=0
+
+# Is dnsmasq currently on our private server?
+dns_privacy_applied() {
+	[ -n "$(uci -q get ziti.main.managed_privacy_dns 2>/dev/null)" ]
+}
+
+# Does the private server answer? Asked directly, never through dnsmasq, which
+# would answer from its own cache and prove nothing about the server.
+dns_privacy_server_ok() {
+	local s to name run=""
+	s=$(cfg_dns_privacy_server); [ -n "$s" ] || return 1
+	to=$(cfg_wd_timeout); name=$(cfg_wd_dns_name)
+	command -v timeout >/dev/null 2>&1 && run="timeout $to"
+	$run nslookup "$name" "$s" >/dev/null 2>&1
+}
+
+dns_privacy_apply() {
+	local s
+	s=$(cfg_dns_privacy_server); [ -n "$s" ] || return 1
+	dns_privacy_applied && return 0
+
+	# noresolv makes dnsmasq ignore resolvfile entirely. Its previous value is
+	# recorded so a revert restores what the user had rather than assuming 0.
+	uci -q get dhcp.@dnsmasq[0].noresolv >/dev/null 2>&1 \
+		&& uci set "ziti.main.managed_privacy_noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv)" \
+		|| uci set "ziti.main.managed_privacy_noresolv=-"
+	uci set "dhcp.@dnsmasq[0].noresolv=1" 2>/dev/null
+	uci add_list "dhcp.@dnsmasq[0].server=$s" 2>/dev/null
+	uci add_list "ziti.main.managed_privacy_dns=$s" 2>/dev/null
+	uci commit ziti
+	uci commit dhcp
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	log "private-dns: dnsmasq now forwards to $s only; the local network no longer sees client lookups"
+	return 0
+}
+
+# $1 is why, for the log. Always succeeds: a revert that cannot complete would
+# leave DNS pointed at a server that is not answering, so it never short-circuits.
+dns_privacy_revert() {
+	local s prev
+	dns_privacy_applied || return 0
+	for s in $(uci -q get ziti.main.managed_privacy_dns 2>/dev/null); do
+		uci del_list "dhcp.@dnsmasq[0].server=$s" 2>/dev/null
+	done
+	uci -q delete ziti.main.managed_privacy_dns 2>/dev/null
+	prev=$(uci -q get ziti.main.managed_privacy_noresolv 2>/dev/null)
+	if [ -z "$prev" ] || [ "$prev" = "-" ]; then
+		uci -q delete dhcp.@dnsmasq[0].noresolv 2>/dev/null
+	else
+		uci set "dhcp.@dnsmasq[0].noresolv=$prev" 2>/dev/null
+	fi
+	uci -q delete ziti.main.managed_privacy_noresolv 2>/dev/null
+	uci commit ziti
+	uci commit dhcp
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	log "private-dns: back on the uplink's resolvers (${1:-no reason given})"
+	return 0
+}
+
+# Called from the watchdog on every tick, and cheap enough to be: the probe
+# itself is rate-limited, and while nothing needs to change this is two uci
+# reads. Switched off in config, it reverts once and then does nothing.
+dns_privacy_tick() {
+	local now
+	if [ "$(cfg_dns_privacy)" != 1 ]; then
+		dns_privacy_revert "switched off in config"
+		return 0
+	fi
+	now=$(date +%s)
+	[ $((now - PRIVACY_DNS_LAST)) -ge "$(cfg_wd_interval)" ] || return 0
+	PRIVACY_DNS_LAST=$now
+	if dns_privacy_server_ok; then
+		dns_privacy_apply
+	else
+		dns_privacy_revert "privacy server stopped answering"
+	fi
+	return 0
+}
+
 # ---- DNS integration ----
 # Program dnsmasq to hand the configured Ziti/home domains to ZET's resolver,
 # while leaving dnsmasq's own default upstream (general DNS) completely untouched.
@@ -1676,6 +1904,7 @@ case "${1:-}" in
 	preflight)     cmd_preflight ;;
 	watchdog)      cmd_watchdog ;;
 	dns-sync)      dns_sync ;;
+	dns-direct)    dns_privacy_revert "${2:-asked to}" ;;
 	bypass-active) bypass_active ;;
-	*) echo "usage: ziti-boot-guard {refresh-hosts|preflight|watchdog|dns-sync|open-direct|bypass-active}" >&2; exit 2 ;;
+	*) echo "usage: ziti-boot-guard {refresh-hosts|preflight|watchdog|dns-sync|dns-direct|open-direct|bypass-active}" >&2; exit 2 ;;
 esac

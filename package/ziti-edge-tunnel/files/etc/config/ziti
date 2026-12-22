@@ -65,6 +65,32 @@ config ziti 'main'
 	# resolver at the .2 of the DNS range (100.64.0.2 for the default
 	# 100.64.0.0/10). Change only if you set a custom dns-ip-range.
 	# option dns_resolver_ip '100.64.0.2'
+	# --- Private DNS (optional; for travelling) ---
+	# Off by default, and nothing below changes unless you turn it on.
+	#
+	# Normally dnsmasq forwards to whatever resolvers the uplink's DHCP handed
+	# it. On your own network that is your own DNS. On a hotel or airport
+	# network it is THEIRS, so every name your clients look up is visible to the
+	# operator of a network you do not trust -- even though the traffic itself
+	# is tunneled. dns_privacy=1 makes dnsmasq ignore the DHCP-provided
+	# resolvers and forward to dns_privacy_server instead.
+	#
+	# dns_privacy_server should be an address the TUNNEL carries, so the query
+	# leaves from your exit rather than from the local network. Do not use your
+	# home resolver's LAN address here: the local network may use the same
+	# subnet, in which case you would be querying a stranger's machine. Give the
+	# resolver a dedicated intercept address on your overlay instead -- a
+	# /32 in 198.18.0.0/15 (RFC 2544, never routed on the internet) cannot
+	# collide with any network you join.
+	#
+	# This CAN take DNS down if it is wrong, which is why the watchdog owns it:
+	# the privacy server is probed on every tick, and dnsmasq is put back on the
+	# DHCP resolvers whenever it stops answering. That is also what gets you
+	# through a captive portal, which works by hijacking DNS -- the probe fails,
+	# the guard falls back, the portal appears, you sign in, and the next good
+	# tick re-arms. A fall-open and a stopped tunnel both revert it too.
+	# option dns_privacy '0'
+	# option dns_privacy_server '198.18.53.53'
 
 # Example -- gets written automatically by the LuCI Identities tab on
 # successful enroll, OR you can hand-edit after a CLI enroll:

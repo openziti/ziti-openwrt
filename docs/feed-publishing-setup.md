@@ -153,9 +153,9 @@ End users need to know which subdirectory matches their device. `docs/feed-hosti
 
 | Device class | URL |
 |---|---|
-| Vanilla OpenWRT 23.05, aarch64 (mvebu, generic) | `https://openziti.io/ziti-openwrt/aarch64_cortex-a53/` |
-| GL.iNet QSDK (GL-BE3600, GL-MT6000, ...) | `https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4/` |
-| Vanilla OpenWRT 23.05, x86_64 / QEMU | `https://openziti.io/ziti-openwrt/x86_64/` |
+| Vanilla OpenWRT 23.05, aarch64 (mvebu, generic) | `https://openziti.io/ziti-openwrt/aarch64_cortex-a53` |
+| GL.iNet QSDK (GL-BE3600, GL-MT6000, ...) | `https://openziti.io/ziti-openwrt/aarch64_cortex-a53_neon-vfpv4` |
+| Vanilla OpenWRT 23.05, x86_64 / QEMU | `https://openziti.io/ziti-openwrt/x86_64` |
 | Public key (any device) | `https://openziti.io/ziti-openwrt/pub.key` |
 
 End-user CLI form:
